@@ -18,12 +18,15 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <random>
+#include <regex>
 #include <sstream>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -497,6 +500,17 @@ std::string json_quote(const std::string &s)
 
 // ------------------------------------------------------------------ request
 
+bool validHipArch(const std::string &arch)
+{
+    static const std::regex pattern("gfx[0-9][0-9a-z]*(:[a-z][a-z0-9_]*[+-])*");
+    return std::regex_match(arch, pattern);
+}
+
+bool is_sha256(const std::string &text)
+{
+    return text.size() == 64 && text.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
 std::string key_digest(const KernelKey &key)
 {
     return sha256_hex(key.text());
@@ -518,9 +532,12 @@ std::string make_request(const KernelKey &k, const std::string &source_path,
           << k.constexprs[i].second << "]";
     o << "],\"num_warps\":" << k.cfg.num_warps << ",\"num_stages\":" << k.cfg.num_stages
       << ",\"target\":{\"backend\":" << json_quote(k.target.backend)
-      << ",\"arch\":" << k.target.arch << ",\"warp_size\":" << k.target.warp_size
+      << ",\"arch\":" << json_quote(k.target.arch) << ",\"warp_size\":" << k.target.warp_size
       << "},\"compiler\":" << json_quote(k.toolchain.compiler)
       << ",\"source_sha256\":" << json_quote(k.toolchain.source_sha256)
+      << ",\"toolchain_id\":" << json_quote(k.toolchain.toolchain_id)
+      << ",\"helper_sha256\":" << json_quote(k.toolchain.helper_sha256)
+      << ",\"driver_version\":" << k.toolchain.driver_version
       << "},\"key_text\":" << json_quote(k.text()) << ",\"source_path\":" << json_quote(source_path)
       << ",\"cache_dir\":" << json_quote(cache_dir) << "}";
     return o.str();
@@ -529,15 +546,27 @@ std::string make_request(const KernelKey &k, const std::string &source_path,
 bool key_text_from_json(const Json &key, std::string &text, std::string &why)
 {
     const std::string *kernel = get_str(key, "kernel"), *compiler = get_str(key, "compiler"),
-                      *src = get_str(key, "source_sha256");
+                      *src = get_str(key, "source_sha256"), *toolchain = get_str(key, "toolchain_id"),
+                      *helper = get_str(key, "helper_sha256");
     const Json *sig = key.get("signature"), *cx = key.get("constexprs"), *tg = key.get("target");
-    long long nw, ns, arch, ws;
-    if (!kernel || !compiler || !src || !sig || sig->kind != Json::Array || !cx ||
+    const std::string *backend = tg ? get_str(*tg, "backend") : nullptr;
+    const std::string *arch = tg ? get_str(*tg, "arch") : nullptr;
+    long long nw, ns, ws, driver;
+    if (!kernel || !compiler || !src || !is_sha256(*src) || !toolchain || !is_sha256(*toolchain) ||
+        !helper || !is_sha256(*helper) || !get_int(key, "driver_version", driver) || driver < 0 || !sig || sig->kind != Json::Array || !cx ||
         cx->kind != Json::Array || !tg || !get_int(key, "num_warps", nw) ||
-        !get_int(key, "num_stages", ns) || !get_int(*tg, "arch", arch) ||
-        !get_int(*tg, "warp_size", ws) || !get_str(*tg, "backend"))
+        !get_int(key, "num_stages", ns) || !arch || !backend ||
+        !get_int(*tg, "warp_size", ws))
     {
         why = "key: missing or mistyped field";
+        return false;
+    }
+    if ((*backend == "hip" && !validHipArch(*arch)) ||
+        (*backend == "cuda" && (arch->size() < 2 || arch->size() > 3 ||
+                               arch->find_first_not_of("0123456789") != std::string::npos)) ||
+        (*backend != "hip" && *backend != "cuda"))
+    {
+        why = "key.target: invalid backend or architecture";
         return false;
     }
     std::ostringstream o;
@@ -568,8 +597,9 @@ bool key_text_from_json(const Json &key, std::string &text, std::string &why)
     o << ";cx=";
     for (std::size_t i = 0; i < c.size(); ++i)
         o << (i ? "," : "") << c[i].first << "=" << c[i].second;
-    o << ";nw=" << nw << ";ns=" << ns << ";target=" << *get_str(*tg, "backend") << ":" << arch
-      << ":" << ws << ";compiler=" << *compiler << ";source=" << *src;
+    o << ";nw=" << nw << ";ns=" << ns << ";target=" << *backend << ":" << *arch
+      << ":" << ws << ";compiler=" << *compiler << ";source=" << *src
+      << ";toolchain=" << *toolchain << ";helper=" << *helper << ";driver=" << driver;
     text = o.str();
     return true;
 }
@@ -802,7 +832,8 @@ bool launch_abi_ok(const Manifest &m, std::string &why)
 }
 
 bool verify_response(const std::string &request, const std::string &response,
-                     std::string &artifact_dir, std::string &status, std::string &why)
+                     std::string &artifact_dir, std::string &status, std::string &why,
+                     std::string *toolchain_id)
 {
     Json q, r;
     std::string err;
@@ -843,6 +874,19 @@ bool verify_response(const std::string &request, const std::string &response,
         const std::string *kind = e ? get_str(*e, "kind") : nullptr;
         why = kind ? *kind : "error without a kind";
         return false;
+    }
+    const std::string *operation = get_str(q, "operation");
+    if (operation && *operation == "identify")
+    {
+        const std::string *identity = get_str(r, "toolchain_id");
+        if (*st != "identified" || !identity || !is_sha256(*identity) || !toolchain_id)
+        {
+            why = "invalid toolchain identity response";
+            return false;
+        }
+        status = *st;
+        *toolchain_id = *identity;
+        return true;
     }
     if (*st != "compiled" && *st != "cached")
     {
@@ -885,6 +929,44 @@ bool verify_response(const std::string &request, const std::string &response,
     return true;
 }
 
+CacheLock::~CacheLock()
+{
+    release();
+}
+
+void CacheLock::release()
+{
+    if (fd_ >= 0)
+        ::close(fd_);
+    fd_ = -1;
+}
+
+bool CacheLock::acquire(const std::string &cache, bool write)
+{
+    release();
+    const std::string path = cache + "/.cache.lock";
+    fd_ = ::open(path.c_str(), (write ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+    if (fd_ < 0 && errno == ENOENT)
+        fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd_ < 0)
+        return false;
+    int result;
+    do
+        result = ::flock(fd_, write ? LOCK_EX : LOCK_SH);
+    while (result != 0 && errno == EINTR);
+    if (result == 0)
+        return true;
+    release();
+    return false;
+}
+
+void touch_cached_artifact(const std::string &dir)
+{
+    struct stat info;
+    if (::stat(dir.c_str(), &info) == 0 && std::time(nullptr) - info.st_mtime >= 60)
+        (void)::utimensat(AT_FDCWD, dir.c_str(), nullptr, 0);
+}
+
 // ------------------------------------------------------------------- runner
 
 namespace
@@ -912,6 +994,64 @@ Reason reason_for(const std::string &kind)
 }
 
 } // namespace
+
+namespace
+{
+std::string read_toolchain_receipt(const std::string &path)
+{
+    Json document;
+    std::string text, why;
+    if (!read_file(path, text) || !json_parse(text, document, why))
+        return {};
+    const std::string *identity = get_str(document, "toolchain_id");
+    const Json *files = document.get("files");
+    if (!identity || !is_sha256(*identity) || !files || files->kind != Json::Array || files->arr.empty())
+        return {};
+    for (const Json &file : files->arr)
+    {
+        if (file.kind != Json::Array || file.arr.size() != 2 ||
+            file.arr[0].kind != Json::String || file.arr[1].kind != Json::String)
+            return {};
+        struct stat info;
+        if (::stat(file.arr[0].str.c_str(), &info) != 0)
+            return {};
+        const auto ns = [](const timespec &value)
+        {
+            return std::to_string(static_cast<long long>(value.tv_sec) * 1000000000LL + value.tv_nsec);
+        };
+        const std::string current = std::to_string(info.st_dev) + ":" + std::to_string(info.st_ino) +
+            ":" + std::to_string(info.st_size) + ":" + ns(info.st_mtim) + ":" + ns(info.st_ctim);
+        if (current != file.arr[1].str)
+            return {};
+    }
+    return *identity;
+}
+} // namespace
+
+CompileOutcome identify_toolchain(const HelperCommand &cmd, const std::string &cache_dir,
+                                  const std::string &backend)
+{
+    std::string command = backend + "\n" + cmd.python + "\n" + cmd.helper;
+    std::string helper;
+    if (sha256_file(cmd.helper, helper))
+        command += "\n" + helper;
+    for (const std::string &env : cmd.env)
+        if (env.find("OPENCV_TRITON_CACHE_MAX_BYTES=") != 0)
+            command += "\n" + env;
+    const std::string receipt = sha256_hex(command);
+    CompileOutcome cached;
+    cached.toolchain_id = read_toolchain_receipt(cache_dir + "/.toolchain/" + receipt + ".json");
+    if (!cached.toolchain_id.empty())
+    {
+        cached.status.code = Code::Prepared;
+        return cached;
+    }
+    const std::string request =
+        "{\"protocol\":" + json_quote(COMPILE_PROTOCOL) + ",\"operation\":\"identify\",\"backend\":" +
+        json_quote(backend) + ",\"cache_dir\":" + json_quote(cache_dir) + ",\"receipt_key\":" +
+        json_quote(receipt) + "}";
+    return run_request(cmd, request);
+}
 
 CompileOutcome compile_key(const HelperCommand &cmd, const KernelKey &key,
                            const std::string &source_path, const std::string &cache_dir)
@@ -942,11 +1082,14 @@ CompileOutcome run_request(const HelperCommand &cmd, const std::string &request)
         return failed(Reason::CompileFailed, "internal", "pipe");
     }
     std::vector<std::string> args = {cmd.python, cmd.helper, "--request", req_path};
+    std::vector<std::string> env = cmd.env;
+    if (cmd.cache_lock_fd >= 0)
+        env.push_back("OPENCV_TRITON_CACHE_LOCK_FD=" + std::to_string(cmd.cache_lock_fd));
     std::vector<char *> argv, envp;
     for (auto &a : args)
         argv.push_back(const_cast<char *>(a.c_str()));
     argv.push_back(nullptr);
-    for (auto &e : cmd.env)
+    for (auto &e : env)
         envp.push_back(const_cast<char *>(e.c_str()));
     envp.push_back(nullptr);
 
@@ -967,6 +1110,8 @@ CompileOutcome run_request(const HelperCommand &cmd, const std::string &request)
             ::dup2(devnull, 0);
         ::close(out[0]);
         ::close(out[1]);
+        if (cmd.cache_lock_fd >= 0 && ::fcntl(cmd.cache_lock_fd, F_SETFD, 0) != 0)
+            ::_exit(126);
         ::execve(cmd.python.c_str(), argv.data(), envp.data());
         ::_exit(127);
     }
@@ -1110,7 +1255,7 @@ CompileOutcome run_request(const HelperCommand &cmd, const std::string &request)
         f.exit_code = o.exit_code;
         return f;
     }
-    if (!verify_response(request, last, dir, status, why))
+    if (!verify_response(request, last, dir, status, why, &o.toolchain_id))
     {
         const std::string kind =
             status == "error"
@@ -1121,6 +1266,8 @@ CompileOutcome run_request(const HelperCommand &cmd, const std::string &request)
         f.exit_code = o.exit_code;
         return f;
     }
+    if (o.exit_code != 0)
+        return failed(Reason::CompileFailed, "helper_crashed", "success response paired with a failing exit");
     o.status.code = Code::Prepared;
     o.status.reason = Reason::None;
     o.kind = status;

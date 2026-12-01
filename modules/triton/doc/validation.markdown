@@ -113,6 +113,23 @@ mkdir -p "$RESULTS"
 "$BUILD_ENABLED/bin/opencv_perf_triton" --gtest_list_tests > "$RESULTS/perf-list.txt"
 ```
 
+Routine Release CI runs the representative dispatch, numerical boundary and
+ownership tests. On HIP the registered `opencv_test_triton_hip` case runs the
+native asynchronous and capture checks. Use `--test_tag_enable=verylong`
+with the common binary for the extended matrices, and pass
+`--gtest_filter='*'` to the standalone HIP binary to select its extended
+groups. Run the two-stream allocation stress separately:
+
+```sh
+"$BUILD_ENABLED/bin/opencv_test_triton" --gtest_also_run_disabled_tests \
+    --gtest_filter=DISABLED_Triton_Stress.TwoStreamTemporaryTables
+```
+
+For the default accuracy timing, run `ctest -R '^opencv_test_triton(_hip)?$'`
+against an empty `OPENCV_TRITON_CACHE_DIR` and then run it again in fresh
+processes using the same cache directory. Report the tests selected and
+distinct valid artifacts produced in each run.
+
 Run perf with the task's selected scope and OpenCV options from a fresh result
 working directory. A successful perf run alone does not demonstrate correctness
 or attainment of an application's performance requirements.

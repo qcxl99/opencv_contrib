@@ -27,6 +27,8 @@
 // the inner-check count separately. Exit is 0 for passing nonempty execution, 1 on
 // failed checks, 2 on invalid/empty selection, and 77 when no usable device exists.
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -546,7 +548,7 @@ static void cvtCase(cv::Size sz, const cv_triton_color::CodeSpec &spec, int dept
                                  b = want.ptr<float>(y)[x * spec.dcn + c];
                     if (!std::isfinite(a) ||
                         std::abs(a - b) > triton_validation::numeric::cvtF32Tolerance(
-                                              b, scale, cv_triton_color::float_cpu_separate4()))
+                                              b, scale))
                     {
                         ok = false;
                         why = cv::format("pixel(%d,%d,%d) got=%.12g ref=%.12g", y, x, c, a, b);
@@ -766,6 +768,20 @@ template <class F> static void refusal(const std::string &name, int expect_code,
 
 // Shared-runtime integration: resize and cvtColor in one process, with real async
 // uploads, LRU eviction and a captured graph replayed after input mutation.
+static bool waitForGraphOwners(long long expected)
+{
+    for (int i = 0; i < 500; ++i)
+    {
+        if (cv::triton::detail::runtimeStats().capture_pin_holds == expected)
+        {
+            cv::triton::releaseGraphResources();
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return false;
+}
+
 static void runtimeChecks(hipStream_t stream)
 {
     namespace detail = cv::triton::detail;
@@ -778,17 +794,19 @@ static void runtimeChecks(hipStream_t stream)
     hipStream_t other = nullptr;
     HIPOK(hipStreamCreate(&other));
     detail::setPoisonNewTables(true);
-    detail::setCacheLimits(64, 256);
+    detail::setModuleCacheLimit(64);
     const auto before = detail::runtimeStats();
     tr::resize(src.view(), a.view(), {63, 47}, cv::INTER_AREA, 0,
                reinterpret_cast<std::uintptr_t>(stream));
     tr::resize(src.view(), b.view(), {63, 47}, cv::INTER_AREA, 0,
                reinterpret_cast<std::uintptr_t>(other));
-    HIPOK(hipDeviceSynchronize());
+    HIPOK(hipStreamSynchronize(stream));
+    HIPOK(hipStreamSynchronize(other));
+    detail::reapCompleted();
     std::string why;
     const cv::Mat reference = resizeOracle(host, {63, 47}, cv::INTER_AREA);
     const auto after = detail::runtimeStats();
-    report(after.cross_stream_waits > before.cross_stream_waits &&
+    report(after.table_uploads == before.table_uploads + 2 && after.live_table_bytes == 0 &&
                compare(
                    roiOf(downloadParent(a), a), reference,
                    [&](double)
@@ -803,7 +821,7 @@ static void runtimeChecks(hipStream_t stream)
                        return 0.0;
                    },
                    why),
-           "fractional AREA tables obey upload-to-consumer dependencies on two streams");
+           "fractional AREA owns and drains individual tables on two streams");
     hipGraph_t graph = nullptr;
     hipGraphExec_t executable = nullptr;
     HIPOK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
@@ -811,7 +829,27 @@ static void runtimeChecks(hipStream_t stream)
                reinterpret_cast<std::uintptr_t>(stream));
     HIPOK(hipStreamEndCapture(stream, &graph));
     HIPOK(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
-    detail::setCacheLimits(0, 0);
+    const auto survivor = detail::runtimeStats();
+    bool independent = survivor.graph_table_bytes > before.graph_table_bytes;
+    for (int i = 0; i < 8; ++i)
+    {
+        hipGraph_t shortGraph = nullptr;
+        hipGraphExec_t shortExec = nullptr;
+        HIPOK(hipStreamBeginCapture(other, hipStreamCaptureModeGlobal));
+        tr::resize(src.view(), b.view(), {63, 47}, cv::INTER_AREA, 0,
+                   reinterpret_cast<std::uintptr_t>(other));
+        HIPOK(hipStreamEndCapture(other, &shortGraph));
+        HIPOK(hipGraphInstantiate(&shortExec, shortGraph, nullptr, nullptr, 0));
+        independent = independent && detail::runtimeStats().graph_table_bytes > survivor.graph_table_bytes;
+        HIPOK(hipGraphDestroy(shortGraph));
+        HIPOK(hipGraphLaunch(shortExec, other));
+        HIPOK(hipStreamSynchronize(other));
+        HIPOK(hipGraphExecDestroy(shortExec));
+        independent = waitForGraphOwners(survivor.capture_pin_holds) && independent;
+        independent = independent && detail::runtimeStats().graph_table_bytes == survivor.graph_table_bytes;
+    }
+    report(independent, "retiring eight graphs frees only their table bytes");
+    detail::setModuleCacheLimit(1);
     const cv::Mat changed = randomImage({96, 64}, CV_8UC1, 992);
     upload(src, changed);
     HIPOK(hipMemset(b.base, 0xA5, b.bytes));
@@ -827,14 +865,14 @@ static void runtimeChecks(hipStream_t stream)
         },
         why);
     report(correct && untouchedOutside(parent, a, 0xA5),
-           "captured fractional AREA executes on new input after module/table LRU eviction");
+           "captured fractional AREA executes on new input after other graphs retire");
     HIPOK(hipGraphExecDestroy(executable));
     HIPOK(hipGraphDestroy(graph));
-    cv::triton::releaseGraphResources();
+    const bool retired = waitForGraphOwners(before.capture_pin_holds);
     detail::reapCompleted();
-    report(detail::runtimeStats().capture_pin_holds == 0,
-           "public releaseGraphResources releases pins after graph destruction");
-    detail::setCacheLimits(64, 256);
+    report(retired && detail::runtimeStats().graph_table_bytes == before.graph_table_bytes,
+           "last graph drops its staged bytes after replay completes");
+    detail::setModuleCacheLimit(64);
     detail::setPoisonNewTables(false);
     HIPOK(hipStreamDestroy(other));
 }

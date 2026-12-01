@@ -43,44 +43,16 @@ def _bm(p, n, BORDER: tl.constexpr):
 
 
 @triton.jit
-def _fma(a, b, c, FUSED: tl.constexpr):
-    """cv::v_fma: fused on an FMA3 build, multiply-then-add otherwise.
-
-    core/hal/intrin_sse.hpp expands v_fma to _mm_add_ps(_mm_mul_ps(a,b), c) when CV_FMA3 is 0.
-    OpenCV's warp kernels use v_fma for the coordinate term AND for the interpolation
-    accumulation, so both must follow the same switch; reproducing only the coordinate one
-    leaves the interpolation off by an ulp, which reaches the integer store.
-    """
-    if FUSED:
-        return libdevice.fma(a, b, c)
-    return libdevice.add_rn(libdevice.mul_rn(a, b), c)
-
-
-@triton.jit
-def _mapped_coord(xf, M00, M10, row_x, row_y, FUSED: tl.constexpr):
-    """The column term of CV_WARPAFFINE_VECTOR_COMPUTE_MAPPED_COORD2.
-
-    `v_fma(M0, dst_x, M_x)` on the CPU is only a fused operation when the build has FMA3:
-    core/hal/intrin_sse.hpp implements v_fma as _mm_add_ps(_mm_mul_ps(a,b), c) when CV_FMA3 is
-    0. An FMA3 build therefore rounds once and a baseline-only build rounds twice, and at a
-    0.5 tie in the interpolation the two land on different source pixels.
-
-    The C++ planner identifies the linked CPU arithmetic with fixed numerical probes
-    and passes it as FUSED. A different rounding at a sampling tie can select an
-    adjacent source pixel.
-    """
-    if FUSED:
-        return (libdevice.fma(xf, M00.to(tl.float32), row_x),
-                libdevice.fma(xf, M10.to(tl.float32), row_y))
-    return (libdevice.add_rn(libdevice.mul_rn(xf, M00.to(tl.float32)), row_x),
-            libdevice.add_rn(libdevice.mul_rn(xf, M10.to(tl.float32)), row_y))
+def _mapped_coord(xf, M00, M10, row_x, row_y):
+    return (libdevice.fma(xf, M00.to(tl.float32), row_x),
+            libdevice.fma(xf, M10.to(tl.float32), row_y))
 
 
 @triton.jit
 def _warp_nearest(src, dst, M00, M01, M02, M10, M11, M12, src_h, src_w, dst_h, dst_w,
                   src_rs, dst_rs, bv0, bv1, bv2, bv3,
                   cn: tl.constexpr, BORDER: tl.constexpr, BORDER_X: tl.constexpr,
-                  BORDER_Y: tl.constexpr, FUSED: tl.constexpr, TRANSPARENT: tl.constexpr,
+                  BORDER_Y: tl.constexpr, TRANSPARENT: tl.constexpr,
                   BLOCK_H: tl.constexpr, BLOCK_W: tl.constexpr):
     pid_h = tl.program_id(0)
     pid_w = tl.program_id(1)
@@ -99,7 +71,7 @@ def _warp_nearest(src, dst, M00, M01, M02, M10, M11, M12, src_h, src_w, dst_h, d
     row_x = libdevice.add_rn(libdevice.mul_rn(yf, M01.to(tl.float32)), M02.to(tl.float32))
     row_y = libdevice.add_rn(libdevice.mul_rn(yf, M11.to(tl.float32)), M12.to(tl.float32))
     xf = xs.to(tl.float32)
-    sx, sy = _mapped_coord(xf, M00, M10, row_x, row_y, FUSED)
+    sx, sy = _mapped_coord(xf, M00, M10, row_x, row_y)
 
     ix = libdevice.rint(sx).to(tl.int32)             # cvRound: half to even
     iy = libdevice.rint(sy).to(tl.int32)
@@ -148,7 +120,7 @@ def _warp_linear(src, dst, M00, M01, M02, M10, M11, M12, src_h, src_w, dst_h, ds
                  src_rs, dst_rs, bv0, bv1, bv2, bv3,
                  cn: tl.constexpr, U8: tl.constexpr, U16: tl.constexpr,
                  BORDER: tl.constexpr, TRANSPARENT: tl.constexpr,
-                 BORDER_X: tl.constexpr, BORDER_Y: tl.constexpr, FUSED: tl.constexpr,
+                 BORDER_X: tl.constexpr, BORDER_Y: tl.constexpr,
                  BLOCK_H: tl.constexpr, BLOCK_W: tl.constexpr):
     pid_h = tl.program_id(0)
     pid_w = tl.program_id(1)
@@ -167,7 +139,7 @@ def _warp_linear(src, dst, M00, M01, M02, M10, M11, M12, src_h, src_w, dst_h, ds
     row_x = libdevice.add_rn(libdevice.mul_rn(yf, M01.to(tl.float32)), M02.to(tl.float32))
     row_y = libdevice.add_rn(libdevice.mul_rn(yf, M11.to(tl.float32)), M12.to(tl.float32))
     xf = xs.to(tl.float32)
-    sx, sy = _mapped_coord(xf, M00, M10, row_x, row_y, FUSED)
+    sx, sy = _mapped_coord(xf, M00, M10, row_x, row_y)
 
     fx = tl.floor(sx)
     fy = tl.floor(sy)
@@ -234,9 +206,9 @@ def _warp_linear(src, dst, M00, M01, M02, M10, M11, M12, src_h, src_w, dst_h, ds
             f = tl.float32
             p00 = p00.to(f); p01 = p01.to(f); p10 = p10.to(f); p11 = p11.to(f)
         # v0 = fma(ax, p01 - p00, p00); v1 = fma(ax, p11 - p10, p10); out = fma(ay, v1 - v0, v0)
-        v0 = _fma(ax, p01 - p00, p00, FUSED)
-        v1 = _fma(ax, p11 - p10, p10, FUSED)
-        v = _fma(ay, v1 - v0, v0, FUSED)
+        v0 = libdevice.fma(ax, p01 - p00, p00)
+        v1 = libdevice.fma(ax, p11 - p10, p10)
+        v = libdevice.fma(ay, v1 - v0, v0)
         if U8:
             v = tl.minimum(tl.maximum(libdevice.rint(v), 0.0), 255.0).to(tl.uint8)
         elif U16:
@@ -263,7 +235,7 @@ def _warp_linear(src, dst, M00, M01, M02, M10, M11, M12, src_h, src_w, dst_h, ds
 
 
 @triton.jit
-def _bicubic_weights_t(a, FUSED: tl.constexpr):
+def _bicubic_weights_t(a):
     """bicubicWeights for one fractional coordinate, float32, in the C++ order.
 
     w0 = A*(a*b2) and w3 = A*(a2*b): the grouping is A*(a*b^2), not (A*a)*b^2 -- the
@@ -275,7 +247,7 @@ def _bicubic_weights_t(a, FUSED: tl.constexpr):
     b2 = libdevice.mul_rn(b, b)
     w0 = libdevice.mul_rn(-0.75, libdevice.mul_rn(a, b2))
     w3 = libdevice.mul_rn(-0.75, libdevice.mul_rn(a2, b))
-    w1 = _fma(a2, _fma(1.25, a, -2.25, FUSED), 1.0, FUSED)   # A+2 = 1.25, A+3 = 2.25
+    w1 = libdevice.fma(a2, libdevice.fma(1.25, a, -2.25), 1.0)   # A+2 = 1.25, A+3 = 2.25
     w2 = libdevice.sub_rn(libdevice.sub_rn(libdevice.sub_rn(1.0, w0), w1), w3)
     return w0, w1, w2, w3
 
@@ -286,7 +258,7 @@ def _warp_cubic(src, dst, M00, M01, M02, M10, M11, M12, src_h, src_w, dst_h, dst
                 cn: tl.constexpr, U8: tl.constexpr, U16: tl.constexpr,
                 BORDER: tl.constexpr, TRANSPARENT: tl.constexpr,
                 BORDER_X: tl.constexpr, BORDER_Y: tl.constexpr,
-                FUSED: tl.constexpr, BLOCK_H: tl.constexpr, BLOCK_W: tl.constexpr):
+                BLOCK_H: tl.constexpr, BLOCK_W: tl.constexpr):
     """INTER_CUBIC: genericWarp -> bicubicVec/bicubicRef (OpenCV 5.0.0).
 
     Different family from _warp_linear/_warp_nearest: the column coordinate is
@@ -325,8 +297,8 @@ def _warp_cubic(src, dst, M00, M01, M02, M10, M11, M12, src_h, src_w, dst_h, dst
     ay = libdevice.sub_rn(sy, fy)
     ix0 = fx.to(tl.int32) - 1
     iy0 = fy.to(tl.int32) - 1
-    wx0, wx1, wx2, wx3 = _bicubic_weights_t(ax, FUSED)
-    wy0, wy1, wy2, wy3 = _bicubic_weights_t(ay, FUSED)
+    wx0, wx1, wx2, wx3 = _bicubic_weights_t(ax)
+    wy0, wy1, wy2, wy3 = _bicubic_weights_t(ay)
 
     # all_outliers: the whole 4-tap window is outside, i.e. floor(sx)-1+3 < 0 or >= width, which
     # with ix0 = floor(sx)-1 is ix0+3 < 0 or ix0 >= width. The upper half is `ix0 + 4 >= width + 4`
@@ -379,8 +351,8 @@ def _warp_cubic(src, dst, M00, M01, M02, M10, M11, M12, src_h, src_w, dst_h, dst
                 if U8 or U16:
                     v = v.to(tl.float32)
                 # BICUBIC_UPDATE_ACC_VEC: rowsum = fma(v, wx, rowsum)
-                rowsum = _fma(v, wx[k], rowsum, FUSED)
-            acc = _fma(rowsum, wy_r, acc, FUSED)
+                rowsum = libdevice.fma(v, wx[k], rowsum)
+            acc = libdevice.fma(rowsum, wy_r, acc)
         if BORDER == 0:
             if c == 0:
                 bv = bv0

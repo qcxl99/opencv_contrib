@@ -10,7 +10,8 @@
 // under a deadline, and accepts only an artifact it can verify itself:
 //
 //   request  {protocol, key{kernel, signature, constexprs, num_warps, num_stages, target,
-//             compiler, source_sha256}, key_text, source_path, cache_dir}
+//             compiler, source_sha256, toolchain_id, helper_sha256, driver_version},
+//             key_text, source_path, cache_dir}
 //   response {protocol, request_sha256, key_digest, status compiled|cached|error, error{kind,
 //             message}, artifact_dir, manifest_sha256}
 //   artifact <cache_dir>/<key_digest>/{manifest.json, kernel.cubin | kernel.hsaco}
@@ -31,7 +32,9 @@
 namespace cv_triton_runtime
 {
 
-constexpr const char *COMPILE_PROTOCOL = "opencv-triton-compile/1";
+bool validHipArch(const std::string &arch);
+
+constexpr const char *COMPILE_PROTOCOL = "opencv-triton-compile/2";
 
 // ------------------------------------------------------------------ utilities
 
@@ -75,6 +78,26 @@ std::string make_request(const KernelKey &key, const std::string &source_path,
                          const std::string &cache_dir);
 std::string key_digest(const KernelKey &key); // sha256(key.text())
 
+// Cooperating readers hold a shared lock until the binary is copied to host
+// memory. Publishers hold an exclusive lock through compilation and eviction.
+class CacheLock
+{
+  public:
+    CacheLock() = default;
+    ~CacheLock();
+    CacheLock(const CacheLock &) = delete;
+    CacheLock &operator=(const CacheLock &) = delete;
+
+    bool acquire(const std::string &cache, bool write);
+    void release();
+    int fd() const { return fd_; }
+
+  private:
+    int fd_ = -1;
+};
+
+void touch_cached_artifact(const std::string &dir);
+
 // --------------------------------------------------------------------- runner
 
 struct HelperCommand
@@ -83,6 +106,7 @@ struct HelperCommand
     std::string helper;           // path to compile_helper.py
     std::vector<std::string> env; // full environment for the child, "K=V"
     double timeout_s = 120;
+    int cache_lock_fd = -1; // sole inherited descriptor for an exclusive cache transaction
 };
 
 struct CompileOutcome
@@ -91,7 +115,7 @@ struct CompileOutcome
     std::string
         kind; // compiled | cached | timeout | helper_crashed | bad_response | <helper error kind>
     std::string response; // raw response text (may be empty)
-    std::string artifact_dir;
+    std::string artifact_dir, toolchain_id;
     int exit_code = 0; // child exit status, -signal, or INT_MIN if unavailable
 };
 
@@ -102,6 +126,8 @@ struct CompileOutcome
 // crashed helper can leave a temporary directory that no reader accepts. The response
 // is verified (protocol,
 // request_sha256, key_digest, manifest_sha256) and so is the artifact before success.
+CompileOutcome identify_toolchain(const HelperCommand &cmd, const std::string &cache_dir,
+                                  const std::string &backend);
 CompileOutcome compile_key(const HelperCommand &cmd, const KernelKey &key,
                            const std::string &source_path, const std::string &cache_dir);
 
@@ -148,7 +174,9 @@ bool verify_artifact(const std::string &dir, const std::string &expected_key_tex
 // Verifies a response against the request bytes it answers. On success, artifact_dir names
 // a verified artifact.
 bool verify_response(const std::string &request, const std::string &response,
-                     std::string &artifact_dir, std::string &status, std::string &why);
+                     std::string &artifact_dir, std::string &status, std::string &why,
+                     std::string *toolchain_id = nullptr);
+bool is_sha256(const std::string &text);
 
 // Rebuilds KernelKey::text() from the protocol's structured key object.
 bool key_text_from_json(const Json &key, std::string &text, std::string &why);

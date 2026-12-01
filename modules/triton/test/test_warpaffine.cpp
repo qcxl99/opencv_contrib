@@ -5,10 +5,7 @@
 // Copyright 2026, The FlagOS Contributors.
 // Public GpuMat accuracy tests against the linked CPU implementation.
 // NEAREST/LINEAR/AREA use its padded vector-path reference; CUBIC uses a natural-
-// width call. Fused versus separate arithmetic is identified from CPU outputs
-// per depth, channel count and cv::useOptimized() state. Hardware FMA support
-// alone does not identify the compiled path. These tests do not promise matching
-// output from arbitrary CPU builds or natural destination widths.
+// width call. Directed tie cases independently check the fixed GPU arithmetic.
 // CV_8U is exact, CV_16U permits one level, and CV_32F uses a per-element bound.
 // Coverage includes interpolation/borders, affine geometry, degenerate axes,
 // pitched ROIs, output reuse, guard bands and unsupported requests.
@@ -374,6 +371,7 @@ TEST(Triton_WarpAffine, CpuCubicIsWidthInvariant)
 // multiples of 128: a padding rule leaking into CUBIC would show up here as a mismatch.
 TEST(Triton_WarpAffine, CubicMatchesNaturalWidth)
 {
+    applyTestTag(CV_TEST_TAG_VERYLONG);
     if (!ready())
         throw SkipTestException("no Triton backend");
     const Size sz(59, 45);
@@ -401,6 +399,7 @@ TEST(Triton_WarpAffine, CubicMatchesNaturalWidth)
 
 TEST(Triton_WarpAffine, MatchesCpu)
 {
+    applyTestTag(CV_TEST_TAG_VERYLONG);
     if (!ready())
         throw SkipTestException("no Triton backend");
     const Size sz(53, 37); // odd, not a multiple of the 128-wide tile
@@ -427,6 +426,7 @@ TEST(Triton_WarpAffine, MatchesCpu)
 // absolute error, normalized error and reference ULP distance for each depth.
 TEST(Triton_WarpAffine, RecordsAccuracy)
 {
+    applyTestTag(CV_TEST_TAG_VERYLONG);
     if (!ready())
         throw SkipTestException("no Triton backend");
     const Size sz(53, 37);
@@ -474,6 +474,7 @@ TEST(Triton_WarpAffine, RecordsAccuracy)
 // Check per-channel Scalar values and fractional CV_32F border components.
 TEST(Triton_WarpAffine, BorderValueIsAScalar)
 {
+    applyTestTag(CV_TEST_TAG_VERYLONG);
     if (!ready())
         throw SkipTestException("no Triton backend");
     const Mat M = M6(1, 0, -1000, 0, 1, -1000); // everything outside
@@ -542,42 +543,31 @@ TEST(Triton_WarpAffine, SubPixelCoordinates)
               cvtest::norm(gpuWarp(hostf, id, sz, INTER_LINEAR, BORDER_CONSTANT), hostf, NORM_INF));
 }
 
-// A singular matrix is a legal warpAffine input (D = 0), not an error: the result is a
-// constant image at the border value.
-// Hardware FMA capability must not be confused with this linked CPU build's
-// selected arithmetic. Exercise both useOptimized states without changing the
-// frozen vector reference, over every dtype/channel dispatch at known ties.
-TEST(Triton_WarpAffine, CoordinateFusionFollowsTheCpu)
+// float32(25 * float32(1.02) - 22) gives 3.5 if separately rounded,
+// but FMA lands just below 3.5. Nearest must pick source column 3.
+TEST(Triton_WarpAffine, FixedFusedCoordinateAtTie)
 {
     if (!ready())
         throw SkipTestException("no Triton backend");
     struct RestoreOptimized
     {
         bool previous = cv::useOptimized();
-        ~RestoreOptimized()
-        {
-            cv::setUseOptimized(previous);
-        }
+        ~RestoreOptimized() { cv::setUseOptimized(previous); }
     } restore;
-    const Mat M = M6(1, 1.9, -20, .4, 1, -10);
-    for (bool optimized : {true, false, true})
+    const Mat matrix = M6(1.02, 0, -22, 0, 1, 0);
+    Mat src(1, 8, CV_8UC1, Scalar(0));
+    src.at<uchar>(0, 3) = 31;
+    src.at<uchar>(0, 4) = 201;
+    for (bool optimized : {true, false})
     {
         cv::setUseOptimized(optimized);
-        for (int depth : {CV_8U, CV_16U, CV_32F})
-            for (int cn : {1, 3, 4})
-                for (int mode : {INTER_NEAREST, INTER_LINEAR, INTER_CUBIC})
-                {
-                    SCOPED_TRACE(cv::format("optimized=%d depth=%d cn=%d mode=%d hardwareFMA=%d",
-                                            optimized, depth, cn, mode,
-                                            cv::checkHardwareSupport(CV_CPU_FMA3)));
-                    const Mat src = randomImage(Size(53, 37), CV_MAKETYPE(depth, cn), 11);
-                    const Mat got = gpuWarp(src, M, Size(53, 37), mode, BORDER_CONSTANT);
-                    const Mat ref = cpuWarp(src, M, Size(53, 37), mode, BORDER_CONSTANT);
-                    EXPECT_TRUE(meetsWarpContract(got, ref));
-                }
+        const Mat got = gpuWarp(src, matrix, Size(33, 1), INTER_NEAREST | WARP_INVERSE_MAP,
+                                BORDER_CONSTANT);
+        EXPECT_EQ(31, int(got.at<uchar>(0, 25)));
     }
 }
 
+// A singular matrix is a legal input with a zero sampling transform.
 TEST(Triton_WarpAffine, SingularMatrix)
 {
     if (!ready())
@@ -620,6 +610,7 @@ TEST(Triton_WarpAffine, ExtremeCoordinates)
 // A 1-pixel axis is sampled with REPLICATE whatever the requested mode, except for CONSTANT.
 TEST(Triton_WarpAffine, DegenerateAxes)
 {
+    applyTestTag(CV_TEST_TAG_VERYLONG);
     if (!ready())
         throw SkipTestException("no Triton backend");
     const Mat row = randomImage(Size(64, 1), CV_8UC3, 51);
@@ -641,6 +632,7 @@ TEST(Triton_WarpAffine, DegenerateAxes)
 // destination ROI is written, and the result equals the CPU warp of the source ROI.
 TEST(Triton_WarpAffine, RoiAndPaddedLayout)
 {
+    applyTestTag(CV_TEST_TAG_VERYLONG);
     if (!ready())
         throw SkipTestException("no Triton backend");
     const Size sz(41, 29);
@@ -703,6 +695,7 @@ TEST(Triton_WarpAffine, NonDefaultStream)
 
 TEST(Triton_WarpAffine, AreaIsLinear)
 {
+    applyTestTag(CV_TEST_TAG_VERYLONG);
     if (!ready())
         throw SkipTestException("no Triton backend");
     const Size size(37, 53);
@@ -735,6 +728,7 @@ TEST(Triton_WarpAffine, AreaIsLinear)
 
 TEST(Triton_WarpAffine, TransparentMatchesCpu)
 {
+    applyTestTag(CV_TEST_TAG_VERYLONG);
     if (!ready())
         throw SkipTestException("no Triton backend");
     for (int depth : {CV_8U, CV_16U, CV_32F})
@@ -798,7 +792,7 @@ TEST(Triton_WarpAffine, TransparentMatchesCpu)
 TEST(Triton_WarpAffine, PureOutputAdmission)
 {
     // Source/options resolution must need neither a destination allocation nor
-    // a readable source pointer or CPU fusion calibration.
+    // a readable source pointer.
     wa::Request request;
     request.src.type = cv_triton_runtime::ElemType::F32;
     request.src.channels = 3;

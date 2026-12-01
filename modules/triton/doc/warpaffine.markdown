@@ -79,30 +79,16 @@ integration.
 CPU reference and accuracy
 --------------------------
 
-A CPU arithmetic **profile** describes how this build rounds coordinate and
-interpolation expressions, including fused multiply-add and vector/tail grouping.
-It is detected from small fixed inputs, not from the GPU model. This selects the
-CPU behavior the GPU emulates; caller images remain on the GPU.
+NEAREST, LINEAR and AREA use a fixed float32 transform. The row product
+and sum round separately. The column term uses fused multiply-add, and
+nearest sampling rounds half ties to even. Interpolated values also use
+a fixed fused evaluation order.
 
-NEAREST/LINEAR/AREA follow the linked OpenCV CPU implementation's vector-path
-arithmetic. In that implementation the SIMD body evaluates a coordinate as
-`v_fma(M0, x, float(y*M1 + M2))`, while scalar tails can use separate operations.
-The expressions may round differently at sampling boundaries. Since the scalar
-tail length depends on destination width, ordinary CPU calls at different
-widths can disagree in their shared region.
-
-The accuracy reference rounds destination width up to a multiple of 128 and
-crops the result to place compared columns in the vector body. For transparent
-borders the reference destination is initialized with the same contents as the
-GPU destination. NEAREST can select an adjacent source pixel at a rounding
-boundary, so exact agreement with an arbitrary natural-width CPU call is not
-guaranteed. LINEAR/AREA can also differ at those boundaries.
-
-The runtime identifies fused versus separate multiply/add with fixed probes of
-the linked CPU implementation, for each depth, channel count and
-`cv::useOptimized()` state. Hardware FMA support alone does not identify the
-compiled dispatch path. This bounded first-use calibration does not compute
-the caller's output on the CPU; an unidentified arithmetic path is rejected.
+The accuracy tests compare typical inputs against padded OpenCV CPU outputs
+and check sampling ties against the defined arithmetic. Padded CPU references
+put the compared columns in the vector body. Some CPU builds or scalar tails
+round the transform differently and can choose a different sample at a boundary.
+Transparent-border tests initialize the CPU and GPU destinations identically.
 
 CUBIC uses the natural-width CPU reference. Its CPU path evaluates coordinates
 from the absolute destination column without the same body/tail split. It uses
@@ -126,8 +112,7 @@ Execution
 Shared parameter validation resolves output metadata before allocation. After
 allocation, runtime validation checks the actual layout, overlap and device
 ownership. Matrix coefficients and border values are runtime arguments, so
-changing them does not itself compile another kernel. Arithmetic mode and
-transparent-border mode participate in the compile key.
+changing them does not itself compile another kernel. Transparent-border mode participates in the compile key.
 
 CUDA uses `1×256` tiles for NEAREST and `2×64` for LINEAR/CUBIC, including AREA.
 HIP uses backend-specific launch shapes with small/narrow-image and C3 NEAREST

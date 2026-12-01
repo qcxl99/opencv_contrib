@@ -50,7 +50,7 @@ String backendName()
 
 void releaseGraphResources()
 {
-    detail::releaseCapturePins();
+    detail::collectGraphResources();
 }
 
 void resize(InputArray, OutputArray, Size, double, double, int, cuda::Stream &)

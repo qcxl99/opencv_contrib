@@ -78,11 +78,12 @@ tests stay in their backend-specific source lists. Update common cases and
 numerical criteria when adding support, and retain tests for unsupported inputs.
 
 Size-dependent tables are built in C++, uploaded on the caller's stream and
-cached. Cross-stream consumers wait on upload events. In-flight calls retain
-modules, tables and upload staging bytes even after cache eviction. Warm calls
-can be captured on a stream where compilation, module loads and table uploads
-are already complete. Release captured resources only under the
-[Graph resources](#graph-release) coordination and completion rules below.
+cached. Resize geometry and color lookup tables are built on the host when
+a submission needs them. Allocation, upload, and release are ordered on the
+submission stream. Table-backed paths require the driver's stream-ordered
+allocator. Applications warm the executable modules before capture. Capture
+records a table allocation, copy, and free as graph nodes and retains the
+host upload bytes with the recording graph.
 
 <a id="cleanup"></a>
 Asynchronous cleanup and context ownership
@@ -100,7 +101,7 @@ unfinished work from failed cleanup:
 | Completion query succeeds | Release references for the completed operation and attempt event cleanup. |
 | Completion query is not-ready | Retain resources for a later noncapturing check. A device-side wait alone does not prove upload host bytes can be released. |
 | Completion query fails | Retain resources and report the error through submission/reap status, diagnostics and private counters. |
-| Upload started without a valid recorded completion marker | Retain ownership until context destruction is established. |
+| Table completion marker unavailable | Retain the associated host staging until context destruction is established. |
 
 If last-owner cleanup fails, a private process-lifetime retirement queue holds
 the entire module/table owner, including upload host bytes. Noncapturing
@@ -136,35 +137,19 @@ Primary-context ownership follows these rules:
 Graph resources {#triton_graph_release}
 --------------------------------------
 
-`releaseGraphResources()` drops **all capture holds maintained by this loaded
-module's selected backend runtime**, across its host threads and recorded
-contexts. It has no graph argument and is not scoped to the calling thread,
-current context or one graph. Other independently loaded runtimes and caller
-image storage have separate ownership.
+Each native graph owns the module and table references for the calls it
+captures. Copies and executables keep their own references. The backend is
+notified when the last reference retires, including any in-flight executions.
+Destroying one graph leaves other graphs usable.
 
-The application coordinates this sequence across every participating thread:
+Normal submissions collect retired owners. Applications can also call
+@ref cv::triton::releaseGraphResources outside capture to collect owners
+that have already retired. It does not force retirement or fence asynchronous
+work. The caller retains the input and output images until all graph executions
+that use them finish.
 
-1. Stop new related capture, replay and concurrent operator submissions.
-2. Confirm every submitted related replay has completed on its actual stream,
-   or through an event ordered after it. Waiting on an unrelated stream is insufficient.
-3. Destroy or permanently disable all related graph executables, preventing future replay.
-4. Call `cv::triton::releaseGraphResources()` while that coordination remains in effect.
-
-Destroying the graph template used for instantiation does not disable its
-executables. Destroying an executable is also not evidence that its submitted
-GPU work has completed. The runtime does not track those executable handles.
-Its mutex protects capture-hold bookkeeping; it does not stop another thread
-from capturing or submitting again, and the release call is not a completion
-fence. Driver resource destruction may itself block, but that is not a substitute
-for the explicit completion check above. Normal submission adds no new global
-synchronization for this contract.
-
-Backend API references: CUDA Driver API 12.8.1,
-[`cuGraphDestroy` and `cuGraphExecDestroy`](https://docs.nvidia.com/cuda/archive/12.8.1/cuda-driver-api/group__CUDA__GRAPH.html);
-HIP 7.2.0,
-[`hipGraphDestroy` and `hipGraphExecDestroy`](https://rocm.docs.amd.com/projects/HIP/en/docs-7.2.0/reference/hip_runtime_api/modules/graph_management.html).
-The application must satisfy the module's completion/ownership preconditions
-rather than infer them from a destroy call returning.
+See the [CUDA user object documentation](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html)
+and [HIP graph management API](https://rocm.docs.amd.com/projects/HIP/en/docs-7.2.0/reference/hip_runtime_api/modules/graph_management.html).
 
 <a id="runtime-toolchain"></a>
 Runtime compiler, ABI and cache {#triton_runtime_toolchain}
@@ -178,8 +163,9 @@ Build commands and toolkit examples are maintained in
 [CUDA setup][cuda-setup] and
 [HIP setup][hip-setup].
 
-The compile key includes source identity, kernel signature, compile-time
-parameters, launch options, target and compiler version. The runtime checks
+The compile key identifies the source, signature, compile-time parameters,
+launch options, target, compiler distribution and backend toolchain, helper
+content, and driver version. The manifest records the driver used at compilation. The runtime checks
 manifest and binary hashes before loading disk artifacts. An unsupported
 compiler launch ABI is rejected. See [architecture and ownership](#architecture) for table uploads,
 stream dependencies and in-flight ownership.
@@ -190,13 +176,28 @@ settings override configured defaults:
 | Setting | Purpose |
 |---|---|
 | `OPENCV_TRITON_CACHE_DIR` | Artifact cache directory |
+| `OPENCV_TRITON_CACHE_MAX_BYTES` | Disk budget in bytes, default 1 GiB |
 | `OPENCV_TRITON_RESOURCES` | Kernel and helper resource directory |
 | `OPENCV_TRITON_PYTHON` | Compiler interpreter |
 | `OPENCV_TRITON_PYTHONPATH` | Compiler Python import path |
 
 Installation places resources under `share/opencv5/triton`, resolved relative
-to the module library. A disk-cache hit runs without the compiler interpreter;
-a cache miss with no usable compiler raises a toolchain error.
+to the module library. With an available interpreter, the first use in a
+process identifies its effective compiler. Runtime-only deployments can
+prepopulate the disk cache using the configuration-time compiler, or provide
+the matching fingerprint as `OPENCV_TRITON_TOOLCHAIN_ID`. The latter is
+printed by `compile_helper.py --identify cuda` or `--identify hip` with the
+compiler's build environment. A missing artifact in a runtime-only deployment
+reports a toolchain error.
+
+Readers share a cache lock while checking and copying an artifact. Compilation,
+publication and eviction take the exclusive lock. Disk reads refresh entry
+recency at most once a minute. In-process module hits use only memory.
+The budget counts bytes in binaries, manifests, staging, quarantine and the
+nested compiler cache. Publication above budget discards quarantine and
+compiler intermediates, then the oldest artifacts, targeting 80% of the limit
+while retaining the newly published artifact. Compilation can temporarily
+use more space. A single artifact larger than the limit is rejected.
 
 The helper stores its private Triton compiler cache under
 `<OPENCV_TRITON_CACHE_DIR>/.triton`, alongside the verified module artifacts.
@@ -286,7 +287,6 @@ Terms used in this module
 | Term | Meaning here |
 |---|---|
 | CPU-compatible GPU kernel | GPU code reproducing the selected CPU algorithm/rounding. The `*_cpu.py` files still execute on the GPU. See the operator numerical guides. |
-| Profile | A pattern of arithmetic observed in the linked CPU build, such as fused versus separate multiply/add or row grouping. It is not a GPU model or a performance profile. [Colour][colour-numerics] and [warp][warp-numerics] select it differently. |
 | Route | A chosen algorithm branch, such as resize copy, nearest, separable interpolation, integer-area or fractional-area sampling. |
 | Plan | C++ output metadata, coordinate/coefficient tables and launch choices prepared for a request. It is separate from GPU execution; see `src/runtime/provider.hpp`. |
 | Owner | The object keeping a resource alive. Caller image/stream owners and runtime module/table owners have separate [lifetimes](#cleanup). |

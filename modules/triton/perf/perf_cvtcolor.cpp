@@ -62,9 +62,7 @@ PERF_TEST_P(Sz_Code, TritonCvtColor, testing::Combine(colorPerfSizes(), testing:
 
     const cv::Mat result = dst.download();
     ASSERT_TRUE(triton_test::meetsCvtContract(result, triton_test::cpuCvt(host, row->code), host,
-                                              triton_test::cvt_cases::floatArithmetic(row->code),
-                                              triton_test::cvt_cases::floatArithmetic(row->code) &&
-                                                  cv_triton_color::float_cpu_separate4()));
+                                              triton_test::cvt_cases::floatArithmetic(row->code)));
     SANITY_CHECK(result, 1e-10);
 }
 
@@ -114,9 +112,7 @@ PERF_TEST_P(Sz_ExtendedCvt, TritonCvtColorExtended,
     }
     const cv::Mat result = dst.download();
     ASSERT_TRUE(triton_test::meetsCvtContract(result, triton_test::cpuCvt(host, row->code), host,
-                                              triton_test::cvt_cases::floatArithmetic(row->code),
-                                              triton_test::cvt_cases::floatArithmetic(row->code) &&
-                                                  cv_triton_color::float_cpu_separate4()));
+                                              triton_test::cvt_cases::floatArithmetic(row->code)));
     SANITY_CHECK(result, 1e-10);
 }
 

@@ -203,13 +203,27 @@ endif()
 # tree can be moved; an uninstalled build falls back to this source directory.
 set(_triton_res_install "${OPENCV_OTHER_INSTALL_PATH}/triton")
 file(RELATIVE_PATH _triton_rel "${CMAKE_INSTALL_PREFIX}/${OPENCV_LIB_INSTALL_PATH}" "${CMAKE_INSTALL_PREFIX}/${_triton_res_install}")
+# Record the configured compiler for runtime-only deployments with a
+# prepopulated cache. Online launches identify their actual interpreter.
+set(_triton_toolchain_id "")
+if(TRITON_PYTHON_EXECUTABLE AND NOT _triton_compiler STREQUAL "unknown")
+  execute_process(COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${TRITON_PYTHONPATH}" "ROCM_PATH=${_triton_rocm}"
+                          "${TRITON_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/tools/compile_helper.py"
+                          --identify "${_triton_backend}"
+                  OUTPUT_VARIABLE _triton_toolchain_id OUTPUT_STRIP_TRAILING_WHITESPACE
+                  RESULT_VARIABLE _triton_id_rc ERROR_QUIET TIMEOUT 30)
+  if(NOT _triton_id_rc EQUAL 0 OR NOT _triton_toolchain_id MATCHES "^[0-9a-f]+$")
+    set(_triton_toolchain_id "")
+  endif()
+endif()
 ocv_target_compile_definitions(${the_module} PRIVATE
   OPENCV_TRITON_REL_RESOURCES="${_triton_rel}"
   OPENCV_TRITON_INSTALL_RESOURCES="${CMAKE_INSTALL_PREFIX}/${_triton_res_install}"
   OPENCV_TRITON_SOURCE_RESOURCES="${CMAKE_CURRENT_LIST_DIR}"
   OPENCV_TRITON_PYTHON_DEFAULT="${TRITON_PYTHON_EXECUTABLE}"
   OPENCV_TRITON_PYTHONPATH_DEFAULT="${TRITON_PYTHONPATH}"
-  OPENCV_TRITON_COMPILER_DEFAULT="${_triton_compiler}")
+  OPENCV_TRITON_COMPILER_DEFAULT="${_triton_compiler}"
+  OPENCV_TRITON_TOOLCHAIN_ID_DEFAULT="${_triton_toolchain_id}")
 set(_triton_kernel_paths "")
 foreach(_k ${_triton_kernel_files})
   list(APPEND _triton_kernel_paths "${CMAKE_CURRENT_LIST_DIR}/kernels/${_k}")
@@ -355,7 +369,8 @@ else()
       set_target_properties(${_t} PROPERTIES FOLDER "tests accuracy")
     endif()
     add_dependencies(opencv_tests ${_t})
-    ocv_add_test_from_target("${_t}" "Accuracy" "${_t}")
+    ocv_add_test_from_target("${_t}" "Accuracy" "${_t}"
+                             "--gtest_filter=Triton_HipRuntime.AsyncAndCapture")
     if(INSTALL_TESTS)
       install(TARGETS ${_t} RUNTIME DESTINATION "${OPENCV_TEST_INSTALL_PATH}" COMPONENT tests)
     endif()

@@ -34,10 +34,7 @@ String backendName()
 
 void releaseGraphResources()
 {
-    // The whole graph lifecycle responsibility of this module: the runtime pins the compiled
-    // module and its tables when a launch is recorded into a capturing stream, and cannot know
-    // when the caller's graph is destroyed. See the declaration for the contract and the cost.
-    detail::releaseCapturePins();
+    detail::collectGraphResources();
 }
 
 namespace

@@ -74,21 +74,24 @@ using CUstream = void*; using hipStream_t = void*;
 using CUmodule = void*; using CUfunction = void*; using CUdeviceptr = std::uintptr_t;
 using hipModule_t = void*; using hipFunction_t = void*;
 std::atomic<long long> g_module_frees{0}, g_table_frees{0};
-int freeStatus = 0, waitStatus = 0, freeCalls = 0, unloadCalls = 0;
+std::atomic<std::size_t> g_live_table_bytes{0}, g_graph_table_bytes{0};
+int freeStatus = 0, freeCalls = 0, unloadCalls = 0;
 int freeMemory(std::uintptr_t) { ++freeCalls; return freeStatus; }
 int freeMemory(void*) { ++freeCalls; return freeStatus; }
 int freeAsync(std::uintptr_t p, void*) { return freeMemory(p); }
 int freeAsync(void* p, void*) { return freeMemory(p); }
 int unloadModule(void*) { ++unloadCalls; return freeStatus; }
-int waitEvent(void*, void*, unsigned) { return waitStatus; }
-#define cuMemFree freeMemory
-#define hipFree freeMemory
+int createEvent(void** output, unsigned) { *output = reinterpret_cast<void*>(9); return 0; }
+int recordEvent(void*, void*) { return 0; }
+constexpr unsigned CU_EVENT_DISABLE_TIMING = 2, hipEventDisableTiming = 2;
+#define cuEventCreate createEvent
+#define hipEventCreateWithFlags createEvent
+#define cuEventRecord recordEvent
+#define hipEventRecord recordEvent
 #define cuMemFreeAsync freeAsync
 #define hipFreeAsync freeAsync
 #define cuModuleUnload unloadModule
 #define hipModuleUnload unloadModule
-#define cuStreamWaitEvent waitEvent
-#define hipStreamWaitEvent waitEvent
 struct CtxGuard { bool valid = true; explicit CtxGuard(NativeContext) {} };
 std::atomic<int> eventQueries{0}, eventDestroys{0}, diagnostics{0};
 Completion completion = Completion::NotReady;
@@ -143,20 +146,25 @@ RESOURCE_TEST = r'''
 void exerciseResources(NativeContext context, std::uint64_t generation) {
     Retirement<TableRes> tables;
     auto* table=new TableRes();table->ctx=context;table->gen=generation;
-    table->base=256;table->uploaded=reinterpret_cast<void*>(9);
-    table->upload_started=table->upload_recorded=true;table->host.resize(64,17);
-    completion=Completion::NotReady;waitStatus=5;
+    table->base=256;table->host.resize(64,17);table->markAllocated(false);
+    table->finish(nullptr);
+    assert(freeCalls==1 && g_live_table_bytes==64);
+    completion=Completion::NotReady;
     tables.dispose(table);
-    assert(tables.size()==1 && table->host[0]==17 && freeCalls==0);
+    assert(tables.size()==1 && table->host[0]==17 && freeCalls==1);
     completion=Completion::Error;tables.retry(false);
-    assert(tables.size()==1 && table->host.size()==64 && freeCalls==0);
-    completion=Completion::Complete;waitStatus=0;freeStatus=7;
+    assert(tables.size()==1 && table->host.size()==64 && freeCalls==1);
+    completion=Completion::Complete;
     tables.retry(false);
-    assert(tables.size()==1 && freeCalls==1 && table->cleanup_failed && tables.hasFailure());
-    tables.retry(false);
-    assert(freeCalls==1); // unknown irreversible outcome must not double-free
+    assert(tables.size()==0 && freeCalls==1 && g_live_table_bytes==0);
+
+    table=new TableRes();table->ctx=context;table->gen=generation;
+    table->base=512;table->host.resize(64,17);table->markAllocated(false);
+    freeStatus=7;table->finish(nullptr);
+    tables.dispose(table);tables.retry(false);
+    assert(tables.size()==1 && freeCalls==2 && table->cleanup_failed && tables.hasFailure());
     invalidId=1;tables.retry(false);invalidId=0;
-    assert(tables.size()==0 && freeCalls==1 && !tables.hasFailure());
+    assert(tables.size()==0 && freeCalls==2 && g_live_table_bytes==0);
     Retirement<ModuleRes> modules;
     auto* module=new ModuleRes();module->ctx=context;module->gen=generation;
     module->mod=reinterpret_cast<void*>(8);
