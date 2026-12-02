@@ -600,6 +600,7 @@ struct State
 {
     std::mutex mu;
     Lru<ModuleRes> modules{64};
+    std::map<CUdevice, CUmemoryPool> tablePools;
     std::list<Pending> pending;
     std::list<Pending> failed_events;     // completion proven; never retry an uncertain destroy
     detail::RuntimeStats st;
@@ -611,6 +612,69 @@ State &S()
 {
     static State *s = new State(); // never destroyed: process exit may follow CUDA teardown
     return *s;
+}
+
+constexpr std::size_t tablePoolBudget = 32 * 1024 * 1024;
+
+template <class Props>
+auto limitTablePool(Props &props, int) -> decltype(props.maxSize = tablePoolBudget, bool())
+{
+    props.maxSize = tablePoolBudget;
+    return true;
+}
+
+template <class Props>
+bool limitTablePool(Props &, long)
+{
+    return false; // This SDK cannot specify a hard pool limit.
+}
+
+CUmemoryPool tablePool()
+{
+    CUdevice device;
+    if (cuCtxGetDevice(&device) != CUDA_SUCCESS)
+        return nullptr;
+
+    State &s = S();
+    std::lock_guard<std::mutex> lock(s.mu);
+    const auto slot = s.tablePools.emplace(device, nullptr);
+    CUmemoryPool &pool = slot.first->second;
+    if (slot.second)
+    {
+        // A device-scoped pool lives with the runtime. It holds storage only.
+        CUmemPoolProps props{};
+        props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+        props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        props.location.id = device;
+        if (limitTablePool(props, 0))
+        {
+            CUmemoryPool created = nullptr;
+            if (cuMemPoolCreate(&created, &props) == CUDA_SUCCESS)
+            {
+                std::uint64_t retain = tablePoolBudget;
+                if (cuMemPoolSetAttribute(created, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &retain) == CUDA_SUCCESS)
+                    pool = created;
+                else
+                    (void)cuMemPoolDestroy(created);
+            }
+        }
+    }
+    return pool;
+}
+
+CUresult allocateTableMemory(CUdeviceptr *base, std::size_t bytes, CUstream stream)
+{
+    if (!recordingCapture && bytes <= tablePoolBudget)
+    {
+        if (CUmemoryPool pool = tablePool())
+        {
+            const CUresult result = cuMemAllocFromPoolAsync(base, bytes, pool, stream);
+            if (result != CUDA_ERROR_OUT_OF_MEMORY && result != CUDA_ERROR_NOT_SUPPORTED)
+                return result;
+        }
+    }
+    // Overflow and graph-owned allocations follow the original stream path.
+    return cuMemAllocAsync(base, bytes, stream);
 }
 
 // Counts only. The caller's vector is destroyed AFTER it releases the state mutex: unloading a
@@ -1065,7 +1129,7 @@ struct TableUse
         }
 
         CUdeviceptr base = 0;
-        CUresult r = cuMemAllocAsync(&base, t.host.size(), stream);
+        CUresult r = allocateTableMemory(&base, t.host.size(), stream);
         if (r != CUDA_SUCCESS)
             return error(Reason::DeviceAlloc, "stream-ordered table allocation: " + cuErr(r));
         t.base = base;

@@ -699,6 +699,7 @@ struct State
     std::map<int, DevInfo> devices;
     std::mutex mu;
     Lru<ModuleRes> modules{64};
+    std::map<hipDevice_t, hipMemPool_t> tablePools;
     std::list<Pending> pending;
     std::list<Pending> failed_events;     // completion proven; never retry an uncertain destroy
     detail::RuntimeStats st;
@@ -710,6 +711,69 @@ State &S()
 {
     static State *s = new State(); // never destroyed: process exit may follow HIP teardown
     return *s;
+}
+
+constexpr std::size_t tablePoolBudget = 32 * 1024 * 1024;
+
+template <class Props>
+auto limitTablePool(Props &props, int) -> decltype(props.maxSize = tablePoolBudget, bool())
+{
+    props.maxSize = tablePoolBudget;
+    return true;
+}
+
+template <class Props>
+bool limitTablePool(Props &, long)
+{
+    return false; // This SDK cannot specify a hard pool limit.
+}
+
+hipMemPool_t tablePool()
+{
+    hipDevice_t device;
+    if (hipCtxGetDevice(&device) != hipSuccess)
+        return nullptr;
+
+    State &s = S();
+    std::lock_guard<std::mutex> lock(s.mu);
+    const auto slot = s.tablePools.emplace(device, nullptr);
+    hipMemPool_t &pool = slot.first->second;
+    if (slot.second)
+    {
+        // A device-scoped pool lives with the runtime. It holds storage only.
+        hipMemPoolProps props{};
+        props.allocType = hipMemAllocationTypePinned;
+        props.location.type = hipMemLocationTypeDevice;
+        props.location.id = device;
+        if (limitTablePool(props, 0))
+        {
+            hipMemPool_t created = nullptr;
+            if (hipMemPoolCreate(&created, &props) == hipSuccess)
+            {
+                std::uint64_t retain = tablePoolBudget;
+                if (hipMemPoolSetAttribute(created, hipMemPoolAttrReleaseThreshold, &retain) == hipSuccess)
+                    pool = created;
+                else
+                    (void)hipMemPoolDestroy(created);
+            }
+        }
+    }
+    return pool;
+}
+
+hipError_t allocateTableMemory(void **base, std::size_t bytes, hipStream_t stream)
+{
+    if (!recordingCapture && bytes <= tablePoolBudget)
+    {
+        if (hipMemPool_t pool = tablePool())
+        {
+            const hipError_t result = hipMallocFromPoolAsync(base, bytes, pool, stream);
+            if (result != hipErrorOutOfMemory && result != hipErrorNotSupported)
+                return result;
+        }
+    }
+    // Overflow and graph-owned allocations follow the original stream path.
+    return hipMallocAsync(base, bytes, stream);
 }
 
 // Counts only. The caller's vector is destroyed AFTER it releases the state mutex: unloading a
@@ -1168,7 +1232,7 @@ struct TableUse
         }
 
         void* base = nullptr;
-        hipError_t r = hipMallocAsync(&base, t.host.size(), stream);
+        hipError_t r = allocateTableMemory(&base, t.host.size(), stream);
         if (r != hipSuccess)
             return error(Reason::DeviceAlloc, "stream-ordered table allocation: " + hipErr(r));
         t.base = reinterpret_cast<std::uintptr_t>(base);

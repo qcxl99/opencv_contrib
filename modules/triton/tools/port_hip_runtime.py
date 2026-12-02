@@ -103,8 +103,9 @@ out = re.sub(r'\bcuErr\(', 'hipErr(', out)
 sub("    CUdeviceptr base = 0;\n    std::vector", "    std::uintptr_t base = 0;\n    std::vector", 1)
 sub("CUresult r = cuMemFreeAsync(base, stream);",
     "hipError_t r = hipFreeAsync(reinterpret_cast<void*>(base), stream);", 1)
-sub("CUdeviceptr base = 0;\n        CUresult r = cuMemAllocAsync(&base, t.host.size(), stream);",
-    "void* base = nullptr;\n        hipError_t r = hipMallocAsync(&base, t.host.size(), stream);", 1)
+sub("CUdeviceptr base = 0;\n        CUresult r = allocateTableMemory(&base, t.host.size(), stream);",
+    "void* base = nullptr;\n        hipError_t r = allocateTableMemory(&base, t.host.size(), stream);", 1)
+sub("allocateTableMemory(CUdeviceptr *base,", "allocateTableMemory(void **base,", 1)
 sub("t.base = base;", "t.base = reinterpret_cast<std::uintptr_t>(base);", 1)
 sub("cuMemsetD8Async(base, 0xFF, t.host.size(), stream)",
     "hipMemsetD8Async(base, 0xFF, t.host.size(), stream)", 1)
@@ -282,6 +283,15 @@ pairs = [
     ("CUDA_ERROR_INVALID_CONTEXT", "hipErrorInvalidContext"),
     ("CUDA_ERROR_CONTEXT_IS_DESTROYED", "hipErrorContextIsDestroyed"),
     ("CUDA_ERROR_DEINITIALIZED", "hipErrorDeinitialized"),
+    ("CUDA_ERROR_OUT_OF_MEMORY", "hipErrorOutOfMemory"),
+    ("CUDA_ERROR_NOT_SUPPORTED", "hipErrorNotSupported"),
+    ("CUmemoryPool", "hipMemPool_t"), ("CUmemPoolProps", "hipMemPoolProps"),
+    ("CU_MEM_ALLOCATION_TYPE_PINNED", "hipMemAllocationTypePinned"),
+    ("CU_MEM_LOCATION_TYPE_DEVICE", "hipMemLocationTypeDevice"),
+    ("CU_MEMPOOL_ATTR_RELEASE_THRESHOLD", "hipMemPoolAttrReleaseThreshold"),
+    ("cuMemPoolCreate", "hipMemPoolCreate"), ("cuMemPoolDestroy", "hipMemPoolDestroy"),
+    ("cuMemPoolSetAttribute", "hipMemPoolSetAttribute"),
+    ("cuMemAllocFromPoolAsync", "hipMallocFromPoolAsync"), ("cuMemAllocAsync", "hipMallocAsync"),
     ("CUDA_SUCCESS", "hipSuccess"),
     ("CUcontext", "hipCtx_t"), ("CUstream", "hipStream_t"), ("CUresult", "hipError_t"),
     ("CUdevice", "hipDevice_t"), ("CUevent", "hipEvent_t"), ("CUmodule", "hipModule_t"),

@@ -80,7 +80,13 @@ numerical criteria when adding support, and retain tests for unsupported inputs.
 Resize geometry and color lookup tables are built on the host when
 a submission needs them. Allocation, upload, and release are ordered on the
 submission stream. Table-backed paths require the driver's stream-ordered
-allocator. Applications warm the executable modules before capture. Capture
+allocator. Ordinary calls use a runtime-owned pool per device where the SDK
+and driver support a hard limit. Each private pool has a 32 MiB capacity and
+a 32 MiB release threshold. The pool can retain backing storage for the life
+of the process. Each call still builds and uploads its own tables. An
+unavailable or exhausted pool uses the original stream-ordered allocator,
+as do requests larger than the private pool. Applications warm the executable
+modules before capture. Capture uses the original stream allocator and
 records a table allocation, copy, and free as graph nodes and retains the
 host upload bytes with the recording graph.
 
