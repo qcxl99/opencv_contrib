@@ -208,6 +208,53 @@ struct State
 {
     std::map<int, DevInfo> devices;''', 1)
 
+# HIP can restore the driver context on pop without restoring the runtime
+# device. Cleanup of another device's event must leave both selections intact.
+sub('''    bool pushed = false, valid = false;
+    explicit CtxGuard(CUcontext c)
+    {
+        CUcontext cur = nullptr;
+        if (cuCtxGetCurrent(&cur) != CUDA_SUCCESS)
+            return;
+        if (c && cur == c)
+            valid = true;
+        else if (c)
+            valid = pushed = cuCtxPushCurrent(c) == CUDA_SUCCESS;
+    }
+    ~CtxGuard()
+    {
+        if (pushed)
+        {
+            CUcontext p;
+            cuCtxPopCurrent(&p);
+        }
+    }''', '''    bool pushed = false, valid = false;
+    hipCtx_t previous = nullptr;
+    int previousDevice = -1;
+
+    explicit CtxGuard(hipCtx_t context)
+    {
+        if (hipCtxGetCurrent(&previous) != hipSuccess)
+            return;
+        if (context && previous == context)
+            valid = true;
+        else if (context && hipGetDevice(&previousDevice) == hipSuccess)
+            valid = pushed = hipCtxPushCurrent(context) == hipSuccess;
+    }
+    ~CtxGuard()
+    {
+        if (!pushed)
+            return;
+        hipCtx_t popped = nullptr;
+        (void)hipCtxPopCurrent(&popped);
+        int currentDevice = -1;
+        if (hipGetDevice(&currentDevice) != hipSuccess || currentDevice != previousDevice)
+            (void)hipSetDevice(previousDevice);
+        hipCtx_t current = nullptr;
+        if (hipCtxGetCurrent(&current) != hipSuccess || current != previous)
+            (void)hipCtxSetCurrent(previous);
+    }''', 1)
+
 # ROCm does not provide DTK's hipCtxGetId extension. Preserve it when exported;
 # otherwise support retained primary contexts only. No pointer-derived fake
 # generation: the retained context is pinned for this process's cache lifetime.

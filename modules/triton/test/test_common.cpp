@@ -7,6 +7,8 @@
 // Guard tests detect writes outside the destination view, including 16U byte damage.
 #include "../validation/device.hpp"
 #include "../validation/guards.hpp"
+#include <cmath>
+#include <cstring>
 #include <limits>
 #include "../validation/reference.hpp"
 #include "../validation/resize_cases.hpp"
@@ -358,8 +360,21 @@ TEST(Triton_Common, CvtColorMixedScale)
             cv::setUseOptimized(value);
         }
     } restore;
-    long long elements = 0;
-    double worst = 0.;
+    struct InputDomain
+    {
+        const char *name;
+        float scale;
+        bool mixed;
+    };
+    const InputDomain domains[] = {{"unit_interval", 1.f, false}, {"mixed_1", 1.f, true},
+                                   {"mixed_255", 255.f, true}, {"mixed_65535", 65535.f, true}};
+    struct DomainStats
+    {
+        CvtErrorStats error;
+        long long elements = 0;
+    };
+    DomainStats results[sizeof(cvt_cases::kCases32F) / sizeof(*cvt_cases::kCases32F)]
+                       [sizeof(domains) / sizeof(*domains)]{};
     for (bool optimized : {false, true})
     {
         cv::setUseOptimized(optimized);
@@ -367,20 +382,20 @@ TEST(Triton_Common, CvtColorMixedScale)
         for (const auto &c : cvt_cases::kCases32F)
             for (int width : {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 19, 31, 32, 33, 63, 65})
                 for (bool roi : {false, true})
-                    for (float scale : {1.f, 255.f, 65535.f})
+                    for (const auto &domain : domains)
                     {
-                        SCOPED_TRACE(cv::format("%s width=%d roi=%d optimized=%d scale=%g", c.name,
-                                                width, roi, optimized, scale));
+                        SCOPED_TRACE(cv::format("%s width=%d roi=%d optimized=%d domain=%s", c.name,
+                                                width, roi, optimized, domain.name));
                         Mat parent(7, width + 7, CV_MAKETYPE(CV_32F, c.scn));
                         RNG rng(12345 + width);
-                        rng.fill(parent, RNG::UNIFORM, -2., 2.);
+                        rng.fill(parent, RNG::UNIFORM, domain.mixed ? -2. : 0., domain.mixed ? 2. : 1.);
                         Mat host = parent(Rect(2, 1, width, 5));
                         if (!roi)
                             host = host.clone();
                         for (int y = 0; y < host.rows; ++y)
                             for (int x = 0; x < width; ++x)
                                 for (int k = 0; k < c.scn; ++k)
-                                    host.ptr<float>(y)[x * c.scn + k] *= (x + y) % 3 ? scale : 1.f;
+                                    host.ptr<float>(y)[x * c.scn + k] *= (x + y) % 3 ? domain.scale : 1.f;
                         device::Image sourceParent;
                         sourceParent.upload(roi ? parent : host);
                         device::Image source =
@@ -397,19 +412,46 @@ TEST(Triton_Common, CvtColorMixedScale)
                         stream.wait();
                         const Mat got = output.download(), ref = cpuCvt(host, c.code);
                         ASSERT_EQ(address, output.address());
+                        auto &result = results[&c - cvt_cases::kCases32F][&domain - domains];
                         ASSERT_TRUE(meetsCvtContract(got, ref, host,
-                                                     cvt_cases::floatArithmetic(c.code)));
-                        const double err = cv::norm(got, ref, NORM_INF);
-                        worst = std::max(worst, err);
-                        elements += got.total() * got.channels();
+                                                     cvt_cases::floatArithmetic(c.code), &result.error));
+                        result.elements += got.total() * got.channels();
                         if (roi)
                         {
                             EXPECT_TRUE(guardsEqual(initial, target.download(), region));
                         }
                     }
     }
-    std::cout << "cvtColor mixed-scale elements=" << elements << " maxabs=" << worst
-              << std::endl;
+    for (const auto &c : cvt_cases::kCases32F)
+        for (const auto &domain : domains)
+        {
+            const auto &result = results[&c - cvt_cases::kCases32F][&domain - domains];
+            const auto &error = result.error;
+            std::cout << cv::format("cvtColor domain=%s code=%s elements=%lld maxabs=%.9g "
+                                    "maxabs_input_scale=%.9g maxabs_ref=%.9g maxratio=%.9g",
+                                    domain.name, c.name, result.elements, error.maxAbsolute,
+                                    error.inputScaleAtMaxAbsolute, error.referenceAtMaxAbsolute,
+                                    error.maxRatio) << std::endl;
+        }
+}
+
+TEST(Triton_Common, CvtColorF32PermutationPreservesBits)
+{
+    requireDevice();
+    std::uint32_t words[] = {0x80000000u, 0x3f800000u, 0x7fc12345u, 0x00000001u,
+                             0x40000000u, 0x7f800000u, 0xffc00001u, 0x00000000u};
+    const std::uint32_t expected[] = {words[2], words[1], words[0], words[3],
+                                      words[6], words[5], words[4], words[7]};
+    const Mat input(1, 2, CV_32FC4, words);
+    device::Image src, dst(input.size(), input.type());
+    src.upload(input);
+    device::Stream stream;
+    device::cvtColor(src, dst, COLOR_BGRA2RGBA, stream);
+    stream.wait();
+    const Mat got = dst.download();
+    ASSERT_EQ(input.size(), got.size());
+    ASSERT_EQ(input.type(), got.type());
+    EXPECT_EQ(0, std::memcmp(got.ptr(), expected, sizeof(expected)));
 }
 
 TEST(Triton_Common, CvtColorAllDeclaredCodesAndDepths)
@@ -436,6 +478,51 @@ TEST(Triton_Common, CvtColorAllDeclaredCodesAndDepths)
             checkCvt(c, seed++, stream);
         }
     }
+}
+
+TEST(Triton_Common, WarpFixedSamplingBoundaries)
+{
+    requireDevice();
+    device::Stream stream;
+    auto run = [&](const Mat &input, const Matx23d &matrix, Size size, int interpolation)
+    {
+        device::Image src, dst(size, input.type());
+        src.upload(input);
+        device::warpAffine(src, dst, Mat(matrix), size, interpolation | WARP_INVERSE_MAP,
+                           BORDER_REPLICATE, Scalar(), stream);
+        stream.wait();
+        return dst.download();
+    };
+
+    uchar sourceValues[] = {0, 1, 2, 31, 201, 5, 6, 7};
+    const Mat source(1, 8, CV_8UC1, sourceValues);
+    const Mat fused = run(source, Matx23d(1.02, 0, -22, 0, 1, 0), Size(33, 1), INTER_NEAREST);
+    // float32(25 * float32(1.02) - 22) is exactly 3.5 with separate rounding.
+    // Fusing the column term puts it below 3.5, so the source column is 3.
+    EXPECT_EQ(31, int(fused.at<uchar>(0, 25)));
+    for (float offset : {std::nextafter(0.5f, 0.f), 0.5f, std::nextafter(0.5f, 1.f)})
+    {
+        const Mat nearest = run(source, Matx23d(1, 0, offset, 0, 1, 0), Size(1, 1), INTER_NEAREST);
+        EXPECT_EQ(offset > 0.5f ? 1 : 0, int(nearest.at<uchar>(0, 0)));
+    }
+    const Mat oddNearest = run(source, Matx23d(1, 0, 1.5, 0, 1, 0), Size(1, 1), INTER_NEAREST);
+    EXPECT_EQ(2, int(oddNearest.at<uchar>(0, 0)));
+
+    uchar rampValues[] = {0, 1, 2, 3}, roundedValues[] = {0, 2, 2};
+    const Mat ramp(1, 4, CV_8UC1, rampValues), rounded(1, 3, CV_8UC1, roundedValues);
+    for (int interpolation : {INTER_LINEAR, INTER_AREA})
+    {
+        const Mat got = run(ramp, Matx23d(1, 0, 0.5, 0, 1, 0), rounded.size(), interpolation);
+        EXPECT_EQ(0., cv::norm(got, rounded, NORM_INF));
+    }
+
+    // At 1.5 the A=-0.75 cubic weights are {-3, 19, 19, -3}/32.
+    // The three rows produce a half tie, positive overshoot and negative overshoot.
+    uchar cubicValues[] = {255, 0, 255, 0, 0, 255, 255, 0, 255, 0, 0, 255};
+    uchar saturatedValues[] = {128, 255, 0};
+    const Mat cubic(3, 4, CV_8UC1, cubicValues), cubicExpected(3, 1, CV_8UC1, saturatedValues);
+    const Mat got = run(cubic, Matx23d(1, 0, 1.5, 0, 1, 0), cubicExpected.size(), INTER_CUBIC);
+    EXPECT_EQ(0., cv::norm(got, cubicExpected, NORM_INF));
 }
 
 TEST(Triton_Common, WarpModesDepthsBordersAndLayouts)

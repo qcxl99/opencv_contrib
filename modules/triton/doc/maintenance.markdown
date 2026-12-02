@@ -81,9 +81,9 @@ Resize geometry and color lookup tables are built on the host when
 a submission needs them. Allocation, upload, and release are ordered on the
 submission stream. Table-backed paths require the driver's stream-ordered
 allocator. Ordinary calls use a runtime-owned pool per device where the SDK
-and driver support a hard limit. Each private pool has a 32 MiB capacity and
-a 32 MiB release threshold. The pool can retain backing storage for the life
-of the process. Each call still builds and uploads its own tables. An
+and driver support a hard limit. Each private pool has a 32 MiB capacity and a
+configurable release threshold that defaults to 32 MiB. The pool can retain
+backing storage for the life of the process. Each call builds and uploads its own tables. An
 unavailable or exhausted pool uses the original stream-ordered allocator,
 as do requests larger than the private pool. Applications warm the executable
 modules before capture. Capture uses the original stream allocator and
@@ -135,6 +135,8 @@ Primary-context ownership follows these rules:
   threads do not add retains.
 - HIP's `hipCtxGetId` path and its fallback share that owner. The fallback registry
   adds identity metadata, not another retain.
+- HIP cleanup on a different device restores both the caller thread's runtime
+  device and its driver context.
 - Static teardown does not release the owner after the driver may be gone.
   Arbitrary primary-context resets and private contexts are unsupported by this fallback.
 
@@ -187,6 +189,7 @@ settings override configured defaults:
 |---|---|
 | `OPENCV_TRITON_CACHE_DIR` | Artifact cache directory |
 | `OPENCV_TRITON_CACHE_MAX_BYTES` | Disk budget in bytes, default 1 GiB |
+| `OPENCV_TRITON_TABLE_POOL_RETAIN_BYTES` | Private pool release threshold per device in decimal bytes, read on the first ordinary table allocation. Default and maximum 33554432 (32 MiB). Zero uses the stream device's current pool. |
 | `OPENCV_TRITON_RESOURCES` | Kernel and helper resource directory |
 | `OPENCV_TRITON_PYTHON` | Compiler interpreter |
 | `OPENCV_TRITON_PYTHONPATH` | Compiler Python import path |

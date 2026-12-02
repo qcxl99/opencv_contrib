@@ -28,6 +28,8 @@ PRELUDE = r'''
 using namespace cv_triton_runtime;
 using NativeContext = void*;
 thread_local NativeContext activeContext = nullptr;
+thread_local NativeContext pushedFrom = nullptr;
+thread_local int runtimeDevice = 0, pushedDevice = 0;
 std::atomic<int> retains{0}, sets{0}, failSets{0}, idQueries{0}, invalidId{0};
 bool nativeId = false;
 int init(unsigned) { return 0; }
@@ -35,6 +37,22 @@ int getCurrent(NativeContext* c) { *c = activeContext; return 0; }
 int setCurrent(NativeContext c) { ++sets; if (failSets > 0) { --failSets; return 5; } activeContext = c; return 0; }
 int deviceGet(int* d, int n) { *d = n; return 0; }
 int getDevice(int* d) { *d = activeContext == reinterpret_cast<void*>(0x2000) ? 1 : 0; return 0; }
+int pushContext(NativeContext c) {
+    pushedFrom = activeContext;
+    pushedDevice = runtimeDevice;
+    activeContext = c;
+    return getDevice(&runtimeDevice);
+}
+int popContext(NativeContext* c) {
+    *c = activeContext;
+    activeContext = pushedFrom;
+#ifndef TEST_HIP_CONTEXT_GUARD
+    runtimeDevice = pushedDevice;
+#endif
+    return 0;
+}
+int getRuntimeDevice(int* d) { *d = runtimeDevice; return 0; }
+int setRuntimeDevice(int d) { runtimeDevice = d; return 0; }
 int retain(NativeContext* c, int d) { ++retains; *c = reinterpret_cast<void*>(0x1000 + d * 0x1000); return 0; }
 int getId(NativeContext c, unsigned long long* g) { ++idQueries; if (invalidId) return invalidId == 1 ? 2 : 5; *g = reinterpret_cast<std::uintptr_t>(c); return 0; }
 int getState(int, unsigned* flags, int* active) { *flags = 0; *active = !invalidId; return invalidId == 2 ? 5 : 0; }
@@ -52,6 +70,8 @@ constexpr int CUDA_SUCCESS = 0, CUDA_ERROR_INVALID_CONTEXT = 2, CUDA_ERROR_CONTE
 #define cuCtxGetCurrent getCurrent
 #define cuCtxSetCurrent setCurrent
 #define cuCtxGetDevice getDevice
+#define cuCtxPushCurrent pushContext
+#define cuCtxPopCurrent popContext
 #define cuCtxGetId getId
 #define cuDeviceGet deviceGet
 #define cuDevicePrimaryCtxRetain retain
@@ -62,6 +82,10 @@ constexpr int hipSuccess=0, hipErrorInvalidContext=2, hipErrorContextIsDestroyed
 #define hipCtxGetCurrent getCurrent
 #define hipCtxSetCurrent setCurrent
 #define hipCtxGetDevice getDevice
+#define hipCtxPushCurrent pushContext
+#define hipCtxPopCurrent popContext
+#define hipGetDevice getRuntimeDevice
+#define hipSetDevice setRuntimeDevice
 #define hipDeviceGet deviceGet
 #define hipDevicePrimaryCtxRetain retain
 #define hipDevicePrimaryCtxGetState getState
@@ -92,7 +116,6 @@ constexpr unsigned CU_EVENT_DISABLE_TIMING = 2, hipEventDisableTiming = 2;
 #define hipFreeAsync freeAsync
 #define cuModuleUnload unloadModule
 #define hipModuleUnload unloadModule
-struct CtxGuard { bool valid = true; explicit CtxGuard(NativeContext) {} };
 std::atomic<int> eventQueries{0}, eventDestroys{0}, diagnostics{0};
 Completion completion = Completion::NotReady;
 Completion eventCompletion(void*) { ++eventQueries; return completion; }
@@ -203,6 +226,13 @@ int main(int argc, char** argv) {
     invalidId = 1;
     assert(contextLife(context,generation)==ContextLife::Gone);
     invalidId = 0;
+    activeContext = reinterpret_cast<void*>(0x2000);
+    runtimeDevice = 1;
+    {
+        CtxGuard guard(reinterpret_cast<void*>(0x1000));
+        assert(guard.valid && activeContext == reinterpret_cast<void*>(0x1000) && runtimeDevice == 0);
+    }
+    assert(activeContext == reinterpret_cast<void*>(0x2000) && runtimeDevice == 1);
     std::cout << "PASS: actual context acquisition + lifetime, 64 threads, SetCurrent failure, two devices, native-ID=" << nativeId << ", retains=" << retains << "\n";
 }
 '''
@@ -218,13 +248,15 @@ def main():
             start = text.index('ContextLife contextLife') if backend == 'cuda' else text.index('hipError_t primaryContext(int device, hipCtx_t& context);')
             end = text.index('struct CleanupDiagnostics', start)
             contexts = text[start:end]
+            guard = text[text.index('struct CtxGuard\n'):start]
             start = text.index('Status currentContext(')
             end = text.index('// ---------------------------------------------------------------- modules', start)
             reap_start = text.index("Status reapLocked(")
             reap_end = text.index("Status currentContext(", reap_start)
             resource_start = text.index("struct ModuleRes")
             resource_end = text.index("thread_local bool recordingCapture", resource_start)
-            code = PRELUDE + ALIASES + contexts + text[start:end] + REAPER_PRELUDE + text[resource_start:resource_end] + text[reap_start:reap_end] + REAPER_TEST + RESOURCE_TEST + MAIN
+            define = '#define TEST_HIP_CONTEXT_GUARD\n' if backend == 'hip' else ''
+            code = define + PRELUDE + ALIASES + guard + contexts + text[start:end] + REAPER_PRELUDE + text[resource_start:resource_end] + text[reap_start:reap_end] + REAPER_TEST + RESOURCE_TEST + MAIN
             path = Path(directory) / (backend + '.cpp'); path.write_text(code)
             executable = path.with_suffix('')
             subprocess.run(shlex.split(args.cxx) + ['-std=c++17', '-pthread', '-O2', '-Wall', '-Wextra',

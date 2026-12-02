@@ -224,23 +224,30 @@ Status error(Reason r, const std::string &msg)
 struct CtxGuard
 {
     bool pushed = false, valid = false;
-    explicit CtxGuard(hipCtx_t c)
+    hipCtx_t previous = nullptr;
+    int previousDevice = -1;
+
+    explicit CtxGuard(hipCtx_t context)
     {
-        hipCtx_t cur = nullptr;
-        if (hipCtxGetCurrent(&cur) != hipSuccess)
+        if (hipCtxGetCurrent(&previous) != hipSuccess)
             return;
-        if (c && cur == c)
+        if (context && previous == context)
             valid = true;
-        else if (c)
-            valid = pushed = hipCtxPushCurrent(c) == hipSuccess;
+        else if (context && hipGetDevice(&previousDevice) == hipSuccess)
+            valid = pushed = hipCtxPushCurrent(context) == hipSuccess;
     }
     ~CtxGuard()
     {
-        if (pushed)
-        {
-            hipCtx_t p;
-            (void)hipCtxPopCurrent(&p);
-        }
+        if (!pushed)
+            return;
+        hipCtx_t popped = nullptr;
+        (void)hipCtxPopCurrent(&popped);
+        int currentDevice = -1;
+        if (hipGetDevice(&currentDevice) != hipSuccess || currentDevice != previousDevice)
+            (void)hipSetDevice(previousDevice);
+        hipCtx_t current = nullptr;
+        if (hipCtxGetCurrent(&current) != hipSuccess || current != previous)
+            (void)hipCtxSetCurrent(previous);
     }
 };
 hipError_t primaryContext(int device, hipCtx_t& context);
@@ -713,12 +720,25 @@ State &S()
     return *s;
 }
 
-constexpr std::size_t tablePoolBudget = 32 * 1024 * 1024;
+constexpr std::size_t tablePoolCapacity = 32 * 1024 * 1024;
+
+std::size_t tablePoolRetention()
+{
+    static const std::size_t budget = []
+    {
+        const std::string value = envStr("OPENCV_TRITON_TABLE_POOL_RETAIN_BYTES");
+        if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+            return tablePoolCapacity;
+        const auto requested = std::strtoull(value.c_str(), nullptr, 10);
+        return requested > tablePoolCapacity ? tablePoolCapacity : static_cast<std::size_t>(requested);
+    }();
+    return budget;
+}
 
 template <class Props>
-auto limitTablePool(Props &props, int) -> decltype(props.maxSize = tablePoolBudget, bool())
+auto limitTablePool(Props &props, int) -> decltype(props.maxSize = tablePoolCapacity, bool())
 {
-    props.maxSize = tablePoolBudget;
+    props.maxSize = tablePoolCapacity;
     return true;
 }
 
@@ -728,7 +748,7 @@ bool limitTablePool(Props &, long)
     return false; // This SDK cannot specify a hard pool limit.
 }
 
-hipMemPool_t tablePool()
+hipMemPool_t tablePool(std::uint64_t retain)
 {
     hipDevice_t device;
     if (hipCtxGetDevice(&device) != hipSuccess)
@@ -750,7 +770,6 @@ hipMemPool_t tablePool()
             hipMemPool_t created = nullptr;
             if (hipMemPoolCreate(&created, &props) == hipSuccess)
             {
-                std::uint64_t retain = tablePoolBudget;
                 if (hipMemPoolSetAttribute(created, hipMemPoolAttrReleaseThreshold, &retain) == hipSuccess)
                     pool = created;
                 else
@@ -763,9 +782,10 @@ hipMemPool_t tablePool()
 
 hipError_t allocateTableMemory(void **base, std::size_t bytes, hipStream_t stream)
 {
-    if (!recordingCapture && bytes <= tablePoolBudget)
+    const std::size_t retain = recordingCapture ? 0 : tablePoolRetention();
+    if (retain != 0 && bytes <= tablePoolCapacity)
     {
-        if (hipMemPool_t pool = tablePool())
+        if (hipMemPool_t pool = tablePool(retain))
         {
             const hipError_t result = hipMallocFromPoolAsync(base, bytes, pool, stream);
             if (result != hipErrorOutOfMemory && result != hipErrorNotSupported)

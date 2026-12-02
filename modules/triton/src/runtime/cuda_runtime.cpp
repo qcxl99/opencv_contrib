@@ -614,12 +614,25 @@ State &S()
     return *s;
 }
 
-constexpr std::size_t tablePoolBudget = 32 * 1024 * 1024;
+constexpr std::size_t tablePoolCapacity = 32 * 1024 * 1024;
+
+std::size_t tablePoolRetention()
+{
+    static const std::size_t budget = []
+    {
+        const std::string value = envStr("OPENCV_TRITON_TABLE_POOL_RETAIN_BYTES");
+        if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+            return tablePoolCapacity;
+        const auto requested = std::strtoull(value.c_str(), nullptr, 10);
+        return requested > tablePoolCapacity ? tablePoolCapacity : static_cast<std::size_t>(requested);
+    }();
+    return budget;
+}
 
 template <class Props>
-auto limitTablePool(Props &props, int) -> decltype(props.maxSize = tablePoolBudget, bool())
+auto limitTablePool(Props &props, int) -> decltype(props.maxSize = tablePoolCapacity, bool())
 {
-    props.maxSize = tablePoolBudget;
+    props.maxSize = tablePoolCapacity;
     return true;
 }
 
@@ -629,7 +642,7 @@ bool limitTablePool(Props &, long)
     return false; // This SDK cannot specify a hard pool limit.
 }
 
-CUmemoryPool tablePool()
+CUmemoryPool tablePool(std::uint64_t retain)
 {
     CUdevice device;
     if (cuCtxGetDevice(&device) != CUDA_SUCCESS)
@@ -651,7 +664,6 @@ CUmemoryPool tablePool()
             CUmemoryPool created = nullptr;
             if (cuMemPoolCreate(&created, &props) == CUDA_SUCCESS)
             {
-                std::uint64_t retain = tablePoolBudget;
                 if (cuMemPoolSetAttribute(created, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &retain) == CUDA_SUCCESS)
                     pool = created;
                 else
@@ -664,9 +676,10 @@ CUmemoryPool tablePool()
 
 CUresult allocateTableMemory(CUdeviceptr *base, std::size_t bytes, CUstream stream)
 {
-    if (!recordingCapture && bytes <= tablePoolBudget)
+    const std::size_t retain = recordingCapture ? 0 : tablePoolRetention();
+    if (retain != 0 && bytes <= tablePoolCapacity)
     {
-        if (CUmemoryPool pool = tablePool())
+        if (CUmemoryPool pool = tablePool(retain))
         {
             const CUresult result = cuMemAllocFromPoolAsync(base, bytes, pool, stream);
             if (result != CUDA_ERROR_OUT_OF_MEMORY && result != CUDA_ERROR_NOT_SUPPORTED)
