@@ -77,8 +77,7 @@ module entry points. These test helpers are not installed. Backend lifecycle
 tests stay in their backend-specific source lists. Update common cases and
 numerical criteria when adding support, and retain tests for unsupported inputs.
 
-Size-dependent tables are built in C++, uploaded on the caller's stream and
-cached. Resize geometry and color lookup tables are built on the host when
+Resize geometry and color lookup tables are built on the host when
 a submission needs them. Allocation, upload, and release are ordered on the
 submission stream. Table-backed paths require the driver's stream-ordered
 allocator. Applications warm the executable modules before capture. Capture
@@ -137,10 +136,15 @@ Primary-context ownership follows these rules:
 Graph resources {#triton_graph_release}
 --------------------------------------
 
-Each native graph owns the module and table references for the calls it
-captures. Copies and executables keep their own references. The backend is
-notified when the last reference retires, including any in-flight executions.
-Destroying one graph leaves other graphs usable.
+Each native graph owns the module and staging references for the calls it
+captures. Its executable keeps those references through in-flight replays.
+Destroying one graph leaves independently captured graphs usable.
+
+On CUDA, a capture that records table allocation and free nodes must be
+replayed as a top-level graph. CUDA 12.8 prohibits cloning or embedding such
+a graph, and allows one live executable per source graph at a time. Capture
+separately when multiple independent executables are needed. See the
+[CUDA 12.8 Driver API graph restrictions](https://docs.nvidia.com/cuda/archive/12.8.0/cuda-driver-api/group__CUDA__GRAPH.html).
 
 Normal submissions collect retired owners. Applications can also call
 @ref cv::triton::releaseGraphResources outside capture to collect owners
@@ -189,15 +193,25 @@ the matching fingerprint as `OPENCV_TRITON_TOOLCHAIN_ID`. The latter is
 printed by `compile_helper.py --identify cuda` or `--identify hip` with the
 compiler's build environment. A missing artifact in a runtime-only deployment
 reports a toolchain error.
+Compiler identity is fixed on first use in a process. Restart the application
+after correcting an interpreter or toolchain identification failure.
 
 Readers share a cache lock while checking and copying an artifact. Compilation,
 publication and eviction take the exclusive lock. Disk reads refresh entry
 recency at most once a minute. In-process module hits use only memory.
-The budget counts bytes in binaries, manifests, staging, quarantine and the
-nested compiler cache. Publication above budget discards quarantine and
-compiler intermediates, then the oldest artifacts, targeting 80% of the limit
-while retaining the newly published artifact. Compilation can temporarily
-use more space. A single artifact larger than the limit is rejected.
+The budget covers artifacts, staging, quarantine, the nested compiler cache
+and compiler identity receipts. A writable cache with a usable compiler helper
+applies a new or reduced budget on first use in a process. The helper also
+checks the budget when it publishes artifacts or receipts. Under pressure it
+discards quarantine and compiler intermediates, then the oldest artifacts,
+targeting 80% of the limit while retaining the artifact just published.
+Compilation can temporarily use more space. Disk loading enforces the limit
+on each artifact including its manifest, even in runtime-only deployments.
+Processes sharing a writable cache should use the same budget.
+
+Compiler requests use unnamed temporary files. Helper maintenance removes
+abandoned artifact staging. Older runtimes may leave named `.req-*` files.
+Those legacy files can be cleared after processes using the older runtime exit.
 
 The helper stores its private Triton compiler cache under
 `<OPENCV_TRITON_CACHE_DIR>/.triton`, alongside the verified module artifacts.

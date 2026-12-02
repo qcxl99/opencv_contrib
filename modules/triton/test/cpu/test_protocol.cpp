@@ -12,6 +12,7 @@
 #include <csignal>
 #include <dirent.h>
 #include <fstream>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -134,6 +135,26 @@ try
             "response bound to exact request bytes");
     Manifest absent;
     require(!verify_artifact(argv[2], text, absent, why), "incomplete artifact refused");
+    const std::string cache = std::string(argv[2]) + "/budget";
+    const std::string artifact = cache + "/" + std::string(64, 'a');
+    const std::string staging = cache + "/.tmp-" + std::string(64, 'a') + "-abandoned";
+    require(::mkdir(cache.c_str(), 0700) == 0 && ::mkdir(artifact.c_str(), 0700) == 0 &&
+                ::mkdir(staging.c_str(), 0700) == 0, "cache budget fixture");
+    std::ofstream(artifact + "/manifest.json") << std::string(256, ' ');
+    std::ofstream(staging + "/kernel.cubin") << "incomplete";
+    std::ofstream(cache + "/.cache-budget") << "1024";
+    require(cache_budget_bytes("") == (std::size_t{1} << 30) && cache_budget_bytes("064") == 64 &&
+                !cache_budget_bytes("-1") && !cache_budget_bytes("12x") && !cache_budget_bytes("0"),
+            "cache budget accepts positive byte counts");
+    require(!verify_artifact(artifact, text, absent, why, 64) &&
+                why == "manifest exceeds the artifact budget or is not a regular file",
+            "disk artifact is rejected before reading an oversized manifest");
+    hipHelper.env = {"OPENCV_TRITON_CACHE_MAX_BYTES=64"};
+    require(maintain_cache(hipHelper, cache, 64).ok(), "apply a reduced budget without compiling");
+    std::string applied;
+    require(read_file(cache + "/.cache-budget", applied) && applied == "64" &&
+                ::access(artifact.c_str(), F_OK) != 0 && ::access(staging.c_str(), F_OK) != 0,
+            "reduced budget evicts old oversized artifacts and abandoned staging");
     HelperCommand command;
     command.python = "/nonexistent/triton-test-python";
     command.helper = "/nonexistent/helper.py";
@@ -184,6 +205,7 @@ try
     };
     const std::string normal =
         "assert sys.argv[1] == '--request'\nassert sys.stdin.buffer.read() == b''\n"
+        "assert sys.argv[2].startswith('/proc/self/fd/')\n"
         "raw = open(sys.argv[2], 'rb').read()\n"
         "print(json.dumps({'protocol': 'opencv-triton-compile/2', 'request_sha256': hashlib.sha256(raw).hexdigest(), "
         "'status': 'error', 'error': {'kind': 'cpu_control', 'message': 'response received'}}), flush=True)\n";

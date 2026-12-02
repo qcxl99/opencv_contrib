@@ -834,6 +834,13 @@ std::shared_ptr<ModuleRes> moduleFor(KernelKey key, CUcontext ctx, std::uint64_t
         st = identity.status;
         return nullptr;
     }
+    static const std::size_t budget = cache_budget_bytes(envStr("OPENCV_TRITON_CACHE_MAX_BYTES"));
+    static const Status maintenance = maintain_cache(helperCommand(c), c.cache, budget);
+    if (!maintenance.ok())
+    {
+        st = maintenance;
+        return nullptr;
+    }
     static const int driverVersion = []()
     {
         int version = 0;
@@ -877,7 +884,7 @@ std::shared_ptr<ModuleRes> moduleFor(KernelKey key, CUcontext ctx, std::uint64_t
         st = error(Reason::CompileFailed, "cannot lock the artifact cache");
         return nullptr;
     }
-    bool from_disk = verify_artifact(dir, text, man, why);
+    bool from_disk = verify_artifact(dir, text, man, why, budget);
     if (!from_disk)
     {
         // Recheck after upgrading. Another process may have published this
@@ -887,7 +894,7 @@ std::shared_ptr<ModuleRes> moduleFor(KernelKey key, CUcontext ctx, std::uint64_t
             st = error(Reason::CompileFailed, "cannot lock the artifact cache for publication");
             return nullptr;
         }
-        from_disk = verify_artifact(dir, text, man, why);
+        from_disk = verify_artifact(dir, text, man, why, budget);
         if (!from_disk)
         {
             if (isDir(dir))
@@ -910,7 +917,7 @@ std::shared_ptr<ModuleRes> moduleFor(KernelKey key, CUcontext ctx, std::uint64_t
                 else
                     ++s.st.helper_cached;
             }
-            if (!verify_artifact(o.artifact_dir, text, man, why))
+            if (!verify_artifact(o.artifact_dir, text, man, why, budget))
             {
                 st = error(Reason::ManifestInvalid, why);
                 return nullptr;

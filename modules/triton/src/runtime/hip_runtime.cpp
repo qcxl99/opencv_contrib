@@ -9,8 +9,8 @@
 //
 // What differs from the CUDA file, and why -- everything else is the same code:
 //   * Target: backend "hip", gfx target ID and warp size queried from the device.
-//     BW1000 uses gfx936/wave64; W7900D uses gfx1100/wave32. Letter-suffix targets such as
-//     gfx90a cannot be represented by this key and are rejected.
+//     BW1000 uses gfx936/wave64; W7900D uses gfx1100/wave32. The key keeps the complete
+//     device target ID, including letter suffixes and reported feature flags.
 //   * Kernels: kernels/<op>_cpu_hip.py where the CUDA source calls a libdevice primitive
 //     the HIP compiler lacks; tools/make_kernels_cpu_hip.py derives resize, cvtColor
 //     and warpAffine sources and rejects stale copies.
@@ -933,6 +933,13 @@ std::shared_ptr<ModuleRes> moduleFor(KernelKey key, hipCtx_t ctx, std::uint64_t 
         st = identity.status;
         return nullptr;
     }
+    static const std::size_t budget = cache_budget_bytes(envStr("OPENCV_TRITON_CACHE_MAX_BYTES"));
+    static const Status maintenance = maintain_cache(helperCommand(c), c.cache, budget);
+    if (!maintenance.ok())
+    {
+        st = maintenance;
+        return nullptr;
+    }
     static const int driverVersion = []()
     {
         int version = 0;
@@ -976,7 +983,7 @@ std::shared_ptr<ModuleRes> moduleFor(KernelKey key, hipCtx_t ctx, std::uint64_t 
         st = error(Reason::CompileFailed, "cannot lock the artifact cache");
         return nullptr;
     }
-    bool from_disk = verify_artifact(dir, text, man, why);
+    bool from_disk = verify_artifact(dir, text, man, why, budget);
     if (!from_disk)
     {
         // Recheck after upgrading. Another process may have published this
@@ -986,7 +993,7 @@ std::shared_ptr<ModuleRes> moduleFor(KernelKey key, hipCtx_t ctx, std::uint64_t 
             st = error(Reason::CompileFailed, "cannot lock the artifact cache for publication");
             return nullptr;
         }
-        from_disk = verify_artifact(dir, text, man, why);
+        from_disk = verify_artifact(dir, text, man, why, budget);
         if (!from_disk)
         {
             if (isDir(dir))
@@ -1009,7 +1016,7 @@ std::shared_ptr<ModuleRes> moduleFor(KernelKey key, hipCtx_t ctx, std::uint64_t 
                 else
                     ++s.st.helper_cached;
             }
-            if (!verify_artifact(o.artifact_dir, text, man, why))
+            if (!verify_artifact(o.artifact_dir, text, man, why, budget))
             {
                 st = error(Reason::ManifestInvalid, why);
                 return nullptr;

@@ -128,6 +128,9 @@ struct CompileOutcome
 // request_sha256, key_digest, manifest_sha256) and so is the artifact before success.
 CompileOutcome identify_toolchain(const HelperCommand &cmd, const std::string &cache_dir,
                                   const std::string &backend);
+std::size_t cache_budget_bytes(const std::string &configured);
+Status maintain_cache(const HelperCommand &cmd, const std::string &cache_dir,
+                      std::size_t budget);
 CompileOutcome compile_key(const HelperCommand &cmd, const KernelKey &key,
                            const std::string &source_path, const std::string &cache_dir);
 
@@ -169,7 +172,7 @@ bool launch_abi_ok(const Manifest &m, std::string &why);
 // ABI = the key's signature in order plus only null pointer parameters after it, and
 // threads = num_warps * warp_size. Returns false with a reason on the first mismatch.
 bool verify_artifact(const std::string &dir, const std::string &expected_key_text, Manifest &out,
-                     std::string &why);
+                     std::string &why, std::size_t budget = SIZE_MAX);
 
 // Verifies a response against the request bytes it answers. On success, artifact_dir names
 // a verified artifact.

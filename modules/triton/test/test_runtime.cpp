@@ -490,12 +490,22 @@ TEST(Triton_Runtime, GraphResourcesAreIndependent)
     ASSERT_EQ(CUDA_SUCCESS, cuGraphInstantiate(&executable, survivor, 0));
     // The executable still owns the captured work after the template is gone.
     ASSERT_EQ(CUDA_SUCCESS, cuGraphDestroy(survivor));
+    const Mat expected = oracle(input, outputSize, 0, 0, INTER_LINEAR);
+    Mat result;
     for (int i = 0; i < 8; ++i)
     {
         CUgraph other = nullptr;
         ASSERT_NO_FATAL_FAILURE(record(other));
         ASSERT_GT(td::runtimeStats().graph_table_bytes, first.graph_table_bytes);
+        CUgraphExec otherExecutable = nullptr;
+        ASSERT_EQ(CUDA_SUCCESS, cuGraphInstantiate(&otherExecutable, other, 0));
         ASSERT_EQ(CUDA_SUCCESS, cuGraphDestroy(other));
+        dst.setTo(Scalar(0), stream);
+        ASSERT_EQ(CUDA_SUCCESS, cuGraphLaunch(otherExecutable, raw));
+        ASSERT_EQ(CUDA_SUCCESS, cuStreamSynchronize(raw));
+        dst.download(result);
+        EXPECT_TRUE(meetsContract(result, expected, INTER_LINEAR));
+        ASSERT_EQ(CUDA_SUCCESS, cuGraphExecDestroy(otherExecutable));
         ASSERT_TRUE(waitForGraphOwners(first.capture_pin_holds));
         ASSERT_EQ(first.graph_table_bytes, td::runtimeStats().graph_table_bytes);
     }
@@ -503,9 +513,8 @@ TEST(Triton_Runtime, GraphResourcesAreIndependent)
     dst.setTo(Scalar(0), stream);
     ASSERT_EQ(CUDA_SUCCESS, cuGraphLaunch(executable, raw));
     ASSERT_EQ(CUDA_SUCCESS, cuStreamSynchronize(raw));
-    Mat result;
     dst.download(result);
-    EXPECT_TRUE(meetsContract(result, oracle(input, outputSize, 0, 0, INTER_LINEAR), INTER_LINEAR));
+    EXPECT_TRUE(meetsContract(result, expected, INTER_LINEAR));
     ASSERT_EQ(CUDA_SUCCESS, cuGraphExecDestroy(executable));
     ASSERT_TRUE(waitForGraphOwners(initial));
     EXPECT_EQ(initialBytes, td::runtimeStats().graph_table_bytes);

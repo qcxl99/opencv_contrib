@@ -40,8 +40,8 @@ sub('// Runtime JIT for the CUDA driver API. See runtime.hpp for execution and o
 //
 // What differs from the CUDA file, and why -- everything else is the same code:
 //   * Target: backend "hip", gfx target ID and warp size queried from the device.
-//     BW1000 uses gfx936/wave64; W7900D uses gfx1100/wave32. Letter-suffix targets such as
-//     gfx90a cannot be represented by this key and are rejected.
+//     BW1000 uses gfx936/wave64; W7900D uses gfx1100/wave32. The key keeps the complete
+//     device target ID, including letter suffixes and reported feature flags.
 //   * Kernels: kernels/<op>_cpu_hip.py where the CUDA source calls a libdevice primitive
 //     the HIP compiler lacks; tools/make_kernels_cpu_hip.py derives resize, cvtColor
 //     and warpAffine sources and rejects stale copies.

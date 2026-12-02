@@ -275,6 +275,13 @@ TEST(Triton_Common, RepresentativeDispatch)
         stream.wait();
         EXPECT_TRUE(meetsContract(out.download(), oracle(host, item.size, 0, 0, item.mode), item.mode));
     }
+    const Mat resizeFloat = randomImage(host.size(), CV_32FC1, 469);
+    device::Image resizeFloatSrc, resizeFloatDst(Size(37, 29), resizeFloat.type());
+    resizeFloatSrc.upload(resizeFloat);
+    device::resize(resizeFloatSrc, resizeFloatDst, resizeFloatDst.size(), 0, 0, INTER_LINEAR, stream);
+    stream.wait();
+    EXPECT_TRUE(meetsContract(resizeFloatDst.download(),
+                              oracle(resizeFloat, resizeFloatDst.size(), 0, 0, INTER_LINEAR), INTER_LINEAR));
 
     uint64 seed = 461;
     const std::vector<int> codes{COLOR_BGR2GRAY, COLOR_BGR2YUV, COLOR_BGR2HSV, COLOR_BGR2Lab,
@@ -290,6 +297,9 @@ TEST(Triton_Common, RepresentativeDispatch)
     for (const auto &entry : cvt_cases::kCases32F)
         if (entry.code == COLOR_BGR2GRAY || entry.code == COLOR_YCrCb2RGB)
             checkCvt(entry, seed++, stream);
+    for (const auto &entry : cvt_cases::kCases16U)
+        if (entry.code == COLOR_BGR2GRAY)
+            checkCvt(entry, seed++, stream);
 
     const Mat translation(Matx23d(1.0, 0.0, 2.25, 0.0, 1.0, -1.5));
     for (int mode : {INTER_NEAREST, INTER_LINEAR, INTER_CUBIC})
@@ -301,6 +311,17 @@ TEST(Triton_Common, RepresentativeDispatch)
         const Mat expected = warpReference(host, translation, host.size(), mode | WARP_INVERSE_MAP,
                                            BORDER_REPLICATE);
         EXPECT_EQ(0.0, cvtest::norm(out.download(), expected, NORM_INF));
+    }
+    for (int type : {CV_16UC1, CV_32FC1})
+    {
+        const Mat typed = randomImage(host.size(), type, seed++);
+        device::Image typedSrc, out(typed.size(), typed.type());
+        typedSrc.upload(typed);
+        const int flags = INTER_NEAREST | WARP_INVERSE_MAP;
+        device::warpAffine(typedSrc, out, translation, typed.size(), flags, BORDER_REPLICATE, Scalar(), stream);
+        stream.wait();
+        EXPECT_EQ(0.0, cvtest::norm(out.download(), warpReference(typed, translation, typed.size(), flags,
+                                                                BORDER_REPLICATE), NORM_INF));
     }
 }
 

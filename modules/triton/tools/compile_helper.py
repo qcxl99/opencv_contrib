@@ -450,28 +450,32 @@ def identify_request(req):
         raise HelperError("invalid_request", "invalid compiler identity receipt path")
     stamps = {}
     identity = checked_toolchain_identity(req.get("backend"), stamps)
+    limit = cache_limit()
+    receipt = json.dumps({"toolchain_id": identity, "files": list(stamps.items())},
+                         separators=(",", ":")).encode()
     # The enclosing cache directory may also be used by an offline reader.
     # Publishing the receipt is optional, so a read-only cache can still run.
     try:
         with cache_writer(cache):
-            directory = Path(cache) / ".toolchain"
-            directory.mkdir(exist_ok=True)
-            with tempfile.NamedTemporaryFile("w", dir=directory, delete=False) as temporary:
-                json.dump({"toolchain_id": identity, "files": list(stamps.items())}, temporary, separators=(",", ":"))
-            os.replace(temporary.name, directory / (key + ".json"))
+            if len(receipt) <= limit:
+                directory = Path(cache) / ".toolchain"
+                directory.mkdir(exist_ok=True)
+                temporary = directory / ".receipt.tmp"
+                write_synced(temporary, receipt)
+                os.replace(temporary, directory / (key + ".json"))
+            apply_cache_budget(cache, limit)
     except OSError:
         pass
     return {"status": "identified", "toolchain_id": identity}
 
 
 def cache_limit():
-    try:
-        size = int(os.environ.get("OPENCV_TRITON_CACHE_MAX_BYTES", str(1 << 30)))
-    except ValueError as exc:
-        raise HelperError("invalid_cache_budget", "cache budget must be a positive byte count") from exc
-    if size <= 0:
+    configured = os.environ.get("OPENCV_TRITON_CACHE_MAX_BYTES") or str(1 << 30)
+    digits = configured.lstrip("0")
+    if (not re.fullmatch(r"[0-9]{1,20}", digits) or
+            int(digits) > sys.maxsize * 2 + 1):
         raise HelperError("invalid_cache_budget", "cache budget must be a positive byte count")
-    return size
+    return int(digits)
 
 
 def cache_entries(cache):
@@ -497,9 +501,12 @@ def tree_bytes(path):
 def prune_cache(cache, limit, protected=None):
     entries = [(entry, tree_bytes(entry.path)) for entry in cache_entries(cache)]
     total = sum(size for _, size in entries)
+    protected_size = next((size for entry, size in entries if entry.path == protected), 0)
+    if protected_size > limit:
+        raise HelperError("cache_budget_exceeded", "artifact exceeds the cache budget")
     if total <= limit:
         return
-    low = max(limit * 4 // 5, next((size for entry, size in entries if entry.path == protected), 0))
+    low = max(limit * 4 // 5, protected_size)
     # Discard quarantine first, then compiler intermediates, then the least
     # recently read completed artifacts.
     def priority(item):
@@ -514,6 +521,20 @@ def prune_cache(cache, limit, protected=None):
             total -= size
 
 
+def apply_cache_budget(cache, limit, protected=None):
+    # The exclusive writer lock also covers abandoned publication staging.
+    for entry in cache_entries(cache):
+        if entry.name.startswith(".tmp-"):
+            shutil.rmtree(entry.path)
+    prune_cache(cache, limit, protected)
+    marker = Path(cache) / ".cache-budget"
+    current = str(limit).encode()
+    if not marker.exists() or marker.read_bytes() != current:
+        pending = marker.with_suffix(".tmp")
+        write_synced(pending, current)
+        os.replace(pending, marker)
+
+
 def serve(raw: bytes) -> dict:
     try:
         req = json.loads(raw)
@@ -521,6 +542,13 @@ def serve(raw: bytes) -> dict:
         raise HelperError("invalid_request", f"request is not JSON: {exc}")
     if isinstance(req, dict) and req.get("protocol") == PROTOCOL and req.get("operation") == "identify":
         return identify_request(req)
+    if isinstance(req, dict) and req.get("protocol") == PROTOCOL and req.get("operation") == "maintain_cache":
+        cache = req.get("cache_dir")
+        if not isinstance(cache, str) or not os.path.isabs(cache):
+            raise HelperError("invalid_request", "invalid cache maintenance path")
+        with cache_writer(cache):
+            apply_cache_budget(cache, cache_limit())
+        return {"status": "cache_maintained"}
     key, text, digest = check_request(req)
     if sha(Path(__file__).read_bytes()) != key["helper_sha256"]:
         raise HelperError("compiler_mismatch", "compile helper content differs from the compile key")
@@ -538,22 +566,22 @@ def serve(raw: bytes) -> dict:
     limit = cache_limit()
     with cache_writer(cache):
         fault("after_lock")
-        for entry in cache_entries(cache):
-            if entry.name.startswith(".tmp-"):
-                shutil.rmtree(entry.path)
         if os.path.isdir(final):
+            if tree_bytes(final) > limit:
+                apply_cache_budget(cache, limit)
+                raise HelperError("cache_budget_exceeded", "existing artifact exceeds the cache budget")
             ok, info = entry_valid(final, text, digest)
             if ok:
                 if time.time() - os.stat(final).st_mtime >= 60:
                     os.utime(final, None)
-                prune_cache(cache, limit, final)
+                apply_cache_budget(cache, limit, final)
                 return dict(out, status="cached", artifact_dir=final, manifest_sha256=info)
             os.rename(final, os.path.join(cache, f".bad-{digest}-{int(time.time() * 1000)}"))
             out["replaced_invalid_entry"] = info
         try:
             entry, binfile, binfmt, binary, abi, launch, tver = build(key, src_path)
         except Exception:
-            prune_cache(cache, limit)
+            apply_cache_budget(cache, limit)
             raise
         tmp = tempfile.mkdtemp(prefix=f".tmp-{digest}-{os.getpid()}-", dir=cache)
         write_synced(os.path.join(tmp, binfile), binary)
@@ -570,10 +598,10 @@ def serve(raw: bytes) -> dict:
         fault("before_rename")
         if len(binary) + len(man_bytes) > limit:
             shutil.rmtree(tmp)
-            prune_cache(cache, limit)
+            apply_cache_budget(cache, limit)
             raise HelperError("cache_budget_exceeded", "compiled artifact exceeds the cache budget")
         os.rename(tmp, final)                       # the one step that publishes
-        prune_cache(cache, limit, final)
+        apply_cache_budget(cache, limit, final)
         fsync_dir(cache)
         return dict(out, status="compiled", artifact_dir=final, manifest_sha256=sha(man_bytes))
 

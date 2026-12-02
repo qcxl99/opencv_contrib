@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 
 
 def check_budget(cache, prune, entries, tree_bytes):
@@ -59,6 +60,24 @@ def check_writer_exclusion(helper, cache):
             assert child.returncode == 0 and output.strip() == "locked"
 
 
+def check_receipt_budget(cache, api):
+    def identify(backend, stamps):
+        assert backend == "cuda"
+        stamps["compiler"] = "x" * 320
+        return "a" * 64
+
+    with patch.dict(api["identify_request"].__globals__, {"checked_toolchain_identity": identify}):
+        with patch.dict(os.environ, {"OPENCV_TRITON_CACHE_MAX_BYTES": "128"}):
+            result = api["identify_request"]({"backend": "cuda", "cache_dir": str(cache), "receipt_key": "b" * 64})
+        assert result["status"] == "identified"
+        assert not (cache / ".toolchain").exists()
+        with patch.dict(os.environ, {"OPENCV_TRITON_CACHE_MAX_BYTES": "550"}):
+            for key in ("b" * 64, "c" * 64):
+                api["identify_request"]({"backend": "cuda", "cache_dir": str(cache), "receipt_key": key})
+        assert sum(api["tree_bytes"](entry.path) for entry in api["cache_entries"](cache)) <= 550
+        assert (cache / ".cache-budget").read_text() == "550"
+
+
 def main():
     helper = sys.argv[1]
     api = runpy.run_path(helper)
@@ -66,7 +85,9 @@ def main():
         cache = Path(directory)
         check_budget(cache, api["prune_cache"], api["cache_entries"], api["tree_bytes"])
         check_writer_exclusion(helper, cache)
-    print("PASS: disk cache reader exclusion, high/low watermarks, quarantine and intermediate accounting")
+    with tempfile.TemporaryDirectory(prefix="triton-receipt-controls-") as directory:
+        check_receipt_budget(Path(directory), api)
+    print("PASS: disk cache reader exclusion, high/low watermarks, quarantine, intermediates and receipts")
 
 
 if __name__ == "__main__":

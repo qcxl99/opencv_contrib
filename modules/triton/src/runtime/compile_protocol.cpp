@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -20,7 +21,6 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
-#include <random>
 #include <regex>
 #include <sstream>
 #include <fcntl.h>
@@ -620,15 +620,34 @@ bool ptx_compatible(const std::string &type, const std::string &ptx)
     return false;
 }
 
+bool file_within_budget(const std::string &path, std::size_t budget)
+{
+    struct stat info;
+    return ::stat(path.c_str(), &info) != 0 ||
+           (S_ISREG(info.st_mode) && info.st_size >= 0 &&
+            static_cast<std::uintmax_t>(info.st_size) <= budget);
+}
+
 } // namespace
 
 bool verify_artifact(const std::string &dir, const std::string &expected_key_text, Manifest &m,
-                     std::string &why)
+                     std::string &why, std::size_t budget)
 {
     std::string text, err;
-    if (!read_file(dir + "/manifest.json", text))
+    const std::string manifest = dir + "/manifest.json";
+    if (!file_within_budget(manifest, budget))
+    {
+        why = "manifest exceeds the artifact budget or is not a regular file";
+        return false;
+    }
+    if (!read_file(manifest, text))
     {
         why = "no manifest.json";
+        return false;
+    }
+    if (text.size() > budget)
+    {
+        why = "manifest exceeds the artifact budget";
         return false;
     }
     Json j;
@@ -690,14 +709,22 @@ bool verify_artifact(const std::string &dir, const std::string &expected_key_tex
     const std::string *bf = get_str(*bin, "file"), *bh = get_str(*bin, "sha256"),
                       *fmt = get_str(*bin, "format");
     long long bytes;
-    if (!bf || !bh || !fmt || !get_int(*bin, "bytes", bytes) || bf->find('/') != std::string::npos)
+    if (!bf || !bh || !fmt || !get_int(*bin, "bytes", bytes) || bytes <= 0 ||
+        bf->find('/') != std::string::npos)
     {
         why = "manifest.binary: bad field";
         return false;
     }
+    const std::string binary = dir + "/" + *bf;
+    const std::size_t available = budget - text.size();
+    if (static_cast<std::uintmax_t>(bytes) > available || !file_within_budget(binary, available))
+    {
+        why = "artifact exceeds the disk cache budget";
+        return false;
+    }
     std::string got;
     std::size_t got_bytes = 0;
-    if (!sha256_file(dir + "/" + *bf, got, &got_bytes))
+    if (!sha256_file(binary, got, &got_bytes))
     {
         why = "binary file missing";
         return false;
@@ -888,6 +915,16 @@ bool verify_response(const std::string &request, const std::string &response,
         *toolchain_id = *identity;
         return true;
     }
+    if (operation && *operation == "maintain_cache")
+    {
+        if (*st != "cache_maintained")
+        {
+            why = "invalid cache maintenance response";
+            return false;
+        }
+        status = *st;
+        return true;
+    }
     if (*st != "compiled" && *st != "cached")
     {
         why = "unknown status " + *st;
@@ -1059,6 +1096,40 @@ CompileOutcome compile_key(const HelperCommand &cmd, const KernelKey &key,
     return run_request(cmd, make_request(key, source_path, cache_dir));
 }
 
+std::size_t cache_budget_bytes(const std::string &configured)
+{
+    if (configured.empty())
+        return std::size_t{1} << 30;
+    std::size_t value = 0;
+    const char *end = configured.data() + configured.size();
+    const auto parsed = std::from_chars(configured.data(), end, value);
+    return parsed.ec == std::errc() && parsed.ptr == end ? value : 0;
+}
+
+Status maintain_cache(const HelperCommand &cmd, const std::string &cache_dir,
+                      std::size_t budget)
+{
+    if (!budget)
+        return {Code::Error, Reason::CompileFailed, "invalid disk cache budget"};
+    // Runtime-only deployments can still load individual artifacts within
+    // their budget. Directory-wide maintenance needs the helper.
+    if (::access(cmd.python.c_str(), X_OK) == 0 && ::access(cache_dir.c_str(), W_OK) == 0)
+    {
+        std::string marker;
+        std::size_t applied = 0;
+        if (read_file(cache_dir + "/.cache-budget", marker) && !marker.empty())
+            applied = cache_budget_bytes(marker);
+        if (!applied || applied > budget)
+        {
+            const std::string request =
+                "{\"protocol\":" + json_quote(COMPILE_PROTOCOL) +
+                ",\"operation\":\"maintain_cache\",\"cache_dir\":" + json_quote(cache_dir) + "}";
+            return run_request(cmd, request).status;
+        }
+    }
+    return {Code::Prepared, Reason::None, {}};
+}
+
 CompileOutcome run_request(const HelperCommand &cmd, const std::string &request)
 {
     Json q;
@@ -1067,20 +1138,19 @@ CompileOutcome run_request(const HelperCommand &cmd, const std::string &request)
         return failed(Reason::CompileFailed, "invalid_request", err);
     const std::string cache = *get_str(q, "cache_dir");
     ::mkdir(cache.c_str(), 0755);
-    std::random_device rd;
-    const std::string req_path =
-        cache + "/.req-" + std::to_string(::getpid()) + "-" + std::to_string(rd()) + ".json";
-    {
-        std::ofstream f(req_path, std::ios::binary);
-        if (!(f << request))
-            return failed(Reason::CompileFailed, "invalid_request", "cannot write " + req_path);
-    }
+    // An unnamed request leaves no cache file if the runtime exits abruptly.
+    const auto closeFile = [](std::FILE *file) { std::fclose(file); };
+    std::unique_ptr<std::FILE, decltype(closeFile)> requestFile(std::tmpfile(), closeFile);
+    if (!requestFile || std::fwrite(request.data(), 1, request.size(), requestFile.get()) != request.size() ||
+        std::fflush(requestFile.get()) != 0)
+        return failed(Reason::CompileFailed, "invalid_request", "cannot stage compiler request");
+    const int requestFd = ::fileno(requestFile.get());
+    if (requestFd <= STDERR_FILENO || ::fcntl(requestFd, F_SETFD, FD_CLOEXEC) != 0)
+        return failed(Reason::CompileFailed, "invalid_request", "cannot prepare request descriptor");
+    const std::string req_path = "/proc/self/fd/" + std::to_string(requestFd);
     int out[2];
     if (::pipe(out) != 0)
-    {
-        ::unlink(req_path.c_str());
         return failed(Reason::CompileFailed, "internal", "pipe");
-    }
     std::vector<std::string> args = {cmd.python, cmd.helper, "--request", req_path};
     std::vector<std::string> env = cmd.env;
     if (cmd.cache_lock_fd >= 0)
@@ -1098,7 +1168,6 @@ CompileOutcome run_request(const HelperCommand &cmd, const std::string &request)
     {
         ::close(out[0]);
         ::close(out[1]);
-        ::unlink(req_path.c_str());
         return failed(Reason::CompileFailed, "internal", "fork");
     }
     if (pid == 0)
@@ -1110,6 +1179,8 @@ CompileOutcome run_request(const HelperCommand &cmd, const std::string &request)
             ::dup2(devnull, 0);
         ::close(out[0]);
         ::close(out[1]);
+        if (::fcntl(requestFd, F_SETFD, 0) != 0)
+            ::_exit(126);
         if (cmd.cache_lock_fd >= 0 && ::fcntl(cmd.cache_lock_fd, F_SETFD, 0) != 0)
             ::_exit(126);
         ::execve(cmd.python.c_str(), argv.data(), envp.data());
@@ -1209,8 +1280,6 @@ CompileOutcome run_request(const HelperCommand &cmd, const std::string &request)
             (void)::poll(nullptr, 0, 10);
         }
     }
-    ::unlink(req_path.c_str());
-
     if (!reaped)
     {
         CompileOutcome f =
