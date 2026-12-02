@@ -132,11 +132,13 @@ std::size_t cache_budget_bytes(const std::string &configured);
 Status maintain_cache(const HelperCommand &cmd, const std::string &cache_dir,
                       std::size_t budget);
 CompileOutcome compile_key(const HelperCommand &cmd, const KernelKey &key,
-                           const std::string &source_path, const std::string &cache_dir);
+                           const std::string &source_path, const std::string &cache_dir,
+                           std::size_t budget);
 
 // The same for a request already serialised (the runtime uses make_request; tests send
 // tampered ones).
-CompileOutcome run_request(const HelperCommand &cmd, const std::string &request);
+CompileOutcome run_request(const HelperCommand &cmd, const std::string &request,
+                           std::size_t budget = std::size_t{1} << 30);
 
 // ------------------------------------------------------------ artifact checks
 
@@ -178,7 +180,7 @@ bool verify_artifact(const std::string &dir, const std::string &expected_key_tex
 // a verified artifact.
 bool verify_response(const std::string &request, const std::string &response,
                      std::string &artifact_dir, std::string &status, std::string &why,
-                     std::string *toolchain_id = nullptr);
+                     std::string *toolchain_id = nullptr, std::size_t budget = std::size_t{1} << 30);
 bool is_sha256(const std::string &text);
 
 // Rebuilds KernelKey::text() from the protocol's structured key object.

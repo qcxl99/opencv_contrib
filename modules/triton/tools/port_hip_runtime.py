@@ -246,14 +246,25 @@ sub('''    bool pushed = false, valid = false;
         if (!pushed)
             return;
         hipCtx_t popped = nullptr;
-        (void)hipCtxPopCurrent(&popped);
+        const hipError_t pop = hipCtxPopCurrent(&popped);
+        if (pop != hipSuccess)
+            cleanupError("hipCtxPopCurrent: " + hipErr(pop));
         int currentDevice = -1;
         if (hipGetDevice(&currentDevice) != hipSuccess || currentDevice != previousDevice)
-            (void)hipSetDevice(previousDevice);
+        {
+            const hipError_t restored = hipSetDevice(previousDevice);
+            if (restored != hipSuccess)
+                cleanupError("hipSetDevice during context restoration: " + hipErr(restored));
+        }
         hipCtx_t current = nullptr;
         if (hipCtxGetCurrent(&current) != hipSuccess || current != previous)
-            (void)hipCtxSetCurrent(previous);
+        {
+            const hipError_t restored = hipCtxSetCurrent(previous);
+            if (restored != hipSuccess)
+                cleanupError("hipCtxSetCurrent during context restoration: " + hipErr(restored));
+        }
     }''', 1)
+sub('struct CtxGuard\n', 'void cleanupError(const std::string &message);\n\nstruct CtxGuard\n', 1)
 
 # ROCm does not provide DTK's hipCtxGetId extension. Preserve it when exported;
 # otherwise support retained primary contexts only. No pointer-derived fake

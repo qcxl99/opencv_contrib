@@ -221,6 +221,8 @@ Status error(Reason r, const std::string &msg)
     return s;
 }
 
+void cleanupError(const std::string &message);
+
 struct CtxGuard
 {
     bool pushed = false, valid = false;
@@ -241,13 +243,23 @@ struct CtxGuard
         if (!pushed)
             return;
         hipCtx_t popped = nullptr;
-        (void)hipCtxPopCurrent(&popped);
+        const hipError_t pop = hipCtxPopCurrent(&popped);
+        if (pop != hipSuccess)
+            cleanupError("hipCtxPopCurrent: " + hipErr(pop));
         int currentDevice = -1;
         if (hipGetDevice(&currentDevice) != hipSuccess || currentDevice != previousDevice)
-            (void)hipSetDevice(previousDevice);
+        {
+            const hipError_t restored = hipSetDevice(previousDevice);
+            if (restored != hipSuccess)
+                cleanupError("hipSetDevice during context restoration: " + hipErr(restored));
+        }
         hipCtx_t current = nullptr;
         if (hipCtxGetCurrent(&current) != hipSuccess || current != previous)
-            (void)hipCtxSetCurrent(previous);
+        {
+            const hipError_t restored = hipCtxSetCurrent(previous);
+            if (restored != hipSuccess)
+                cleanupError("hipCtxSetCurrent during context restoration: " + hipErr(restored));
+        }
     }
 };
 hipError_t primaryContext(int device, hipCtx_t& context);
@@ -783,7 +795,9 @@ hipMemPool_t tablePool(std::uint64_t retain)
 hipError_t allocateTableMemory(void **base, std::size_t bytes, hipStream_t stream)
 {
     const std::size_t retain = recordingCapture ? 0 : tablePoolRetention();
-    if (retain != 0 && bytes <= tablePoolCapacity)
+    // A request exactly at the pool limit can round up to a second backing
+    // block on HIP. Leave such requests to the stream's current allocator.
+    if (retain != 0 && bytes < tablePoolCapacity)
     {
         if (hipMemPool_t pool = tablePool(retain))
         {
@@ -1087,7 +1101,7 @@ std::shared_ptr<ModuleRes> moduleFor(KernelKey key, hipCtx_t ctx, std::uint64_t 
             }
             HelperCommand command = helperCommand(c);
             command.cache_lock_fd = cacheLock.fd();
-            CompileOutcome o = compile_key(command, key, kernels_source, c.cache);
+            CompileOutcome o = compile_key(command, key, kernels_source, c.cache, budget);
             if (!o.status.ok())
             {
                 st = o.status;

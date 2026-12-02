@@ -135,6 +135,18 @@ try
             "response bound to exact request bytes");
     Manifest absent;
     require(!verify_artifact(argv[2], text, absent, why), "incomplete artifact refused");
+    const std::string responseDir = std::string(argv[2]) + "/" + key_digest(key);
+    require(::mkdir(responseDir.c_str(), 0700) == 0, "helper response budget fixture");
+    std::ofstream(responseDir + "/manifest.json") << std::string(256, ' ');
+    const std::string oversizedResponse =
+        "{\"protocol\":" + json_quote(COMPILE_PROTOCOL) +
+        ",\"request_sha256\":" + json_quote(sha256_hex(request)) +
+        ",\"status\":\"compiled\",\"key_digest\":" + json_quote(key_digest(key)) +
+        ",\"artifact_dir\":" + json_quote(responseDir) +
+        ",\"manifest_sha256\":" + json_quote(sha256_hex(std::string(256, ' '))) + "}";
+    require(!verify_response(request, oversizedResponse, dir, status, why, nullptr, 64) &&
+                why == "manifest exceeds the artifact budget or is not a regular file",
+            "helper response uses the loader's budget before hashing the manifest");
     const std::string cache = std::string(argv[2]) + "/budget";
     const std::string artifact = cache + "/" + std::string(64, 'a');
     const std::string staging = cache + "/.tmp-" + std::string(64, 'a') + "-abandoned";

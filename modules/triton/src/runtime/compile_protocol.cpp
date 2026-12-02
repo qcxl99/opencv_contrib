@@ -860,7 +860,7 @@ bool launch_abi_ok(const Manifest &m, std::string &why)
 
 bool verify_response(const std::string &request, const std::string &response,
                      std::string &artifact_dir, std::string &status, std::string &why,
-                     std::string *toolchain_id)
+                     std::string *toolchain_id, std::size_t budget)
 {
     Json q, r;
     std::string err;
@@ -953,14 +953,20 @@ bool verify_response(const std::string &request, const std::string &response,
         why = "artifact_dir is not <cache_dir>/<key_digest>";
         return false;
     }
+    const std::string manifest = *dir + "/manifest.json";
+    if (!file_within_budget(manifest, budget))
+    {
+        why = "manifest exceeds the artifact budget or is not a regular file";
+        return false;
+    }
     std::string mh;
-    if (!sha256_file(*dir + "/manifest.json", mh) || mh != *ms)
+    if (!sha256_file(manifest, mh) || mh != *ms)
     {
         why = "manifest is not the one the response names";
         return false;
     }
     Manifest m;
-    if (!verify_artifact(*dir, *kt, m, why))
+    if (!verify_artifact(*dir, *kt, m, why, budget))
         return false;
     artifact_dir = *dir;
     return true;
@@ -1091,9 +1097,10 @@ CompileOutcome identify_toolchain(const HelperCommand &cmd, const std::string &c
 }
 
 CompileOutcome compile_key(const HelperCommand &cmd, const KernelKey &key,
-                           const std::string &source_path, const std::string &cache_dir)
+                           const std::string &source_path, const std::string &cache_dir,
+                           std::size_t budget)
 {
-    return run_request(cmd, make_request(key, source_path, cache_dir));
+    return run_request(cmd, make_request(key, source_path, cache_dir), budget);
 }
 
 std::size_t cache_budget_bytes(const std::string &configured)
@@ -1130,7 +1137,7 @@ Status maintain_cache(const HelperCommand &cmd, const std::string &cache_dir,
     return {Code::Prepared, Reason::None, {}};
 }
 
-CompileOutcome run_request(const HelperCommand &cmd, const std::string &request)
+CompileOutcome run_request(const HelperCommand &cmd, const std::string &request, std::size_t budget)
 {
     Json q;
     std::string err;
@@ -1324,7 +1331,7 @@ CompileOutcome run_request(const HelperCommand &cmd, const std::string &request)
         f.exit_code = o.exit_code;
         return f;
     }
-    if (!verify_response(request, last, dir, status, why, &o.toolchain_id))
+    if (!verify_response(request, last, dir, status, why, &o.toolchain_id, budget))
     {
         const std::string kind =
             status == "error"

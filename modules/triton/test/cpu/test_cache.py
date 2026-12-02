@@ -5,6 +5,7 @@
 # Copyright 2026, The FlagOS Contributors.
 
 import fcntl
+import json
 import os
 import runpy
 from pathlib import Path
@@ -78,6 +79,30 @@ def check_receipt_budget(cache, api):
         assert (cache / ".cache-budget").read_text() == "550"
 
 
+def check_staging_removed_before_build(cache, helper, api):
+    staging = cache / (".tmp-" + "a" * 64 + "-abandoned")
+    staging.mkdir()
+    (staging / "kernel.cubin").write_bytes(b"incomplete")
+    source = cache / "kernel.py"
+    source.write_text("# test fixture\n")
+    sha = api["sha"]
+    key = {"helper_sha256": sha(Path(helper).read_bytes()), "source_sha256": sha(source.read_bytes())}
+
+    def build(*_):
+        assert not staging.exists()
+        raise KeyboardInterrupt
+
+    request = json.dumps({"source_path": str(source), "cache_dir": str(cache)}).encode()
+    with patch.dict(api["serve"].__globals__, {"check_request": lambda _: (key, "", "b" * 64),
+                                              "build": build}):
+        try:
+            api["serve"](request)
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("the compile was not interrupted")
+
+
 def main():
     helper = sys.argv[1]
     api = runpy.run_path(helper)
@@ -87,7 +112,9 @@ def main():
         check_writer_exclusion(helper, cache)
     with tempfile.TemporaryDirectory(prefix="triton-receipt-controls-") as directory:
         check_receipt_budget(Path(directory), api)
-    print("PASS: disk cache reader exclusion, high/low watermarks, quarantine, intermediates and receipts")
+    with tempfile.TemporaryDirectory(prefix="triton-staging-controls-") as directory:
+        check_staging_removed_before_build(Path(directory), helper, api)
+    print("PASS: disk cache reader exclusion, eviction, receipts and pre-build staging recovery")
 
 
 if __name__ == "__main__":

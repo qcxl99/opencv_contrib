@@ -521,11 +521,15 @@ def prune_cache(cache, limit, protected=None):
             total -= size
 
 
-def apply_cache_budget(cache, limit, protected=None):
-    # The exclusive writer lock also covers abandoned publication staging.
+def remove_abandoned_staging(cache):
+    # Only call while holding the exclusive cache writer lock.
     for entry in cache_entries(cache):
         if entry.name.startswith(".tmp-"):
             shutil.rmtree(entry.path)
+
+
+def apply_cache_budget(cache, limit, protected=None):
+    remove_abandoned_staging(cache)
     prune_cache(cache, limit, protected)
     marker = Path(cache) / ".cache-budget"
     current = str(limit).encode()
@@ -565,6 +569,7 @@ def serve(raw: bytes) -> dict:
     final = os.path.join(cache, digest)
     limit = cache_limit()
     with cache_writer(cache):
+        remove_abandoned_staging(cache)
         fault("after_lock")
         if os.path.isdir(final):
             if tree_bytes(final) > limit:

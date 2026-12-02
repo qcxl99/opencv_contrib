@@ -32,6 +32,7 @@ thread_local NativeContext pushedFrom = nullptr;
 thread_local int runtimeDevice = 0, pushedDevice = 0;
 std::atomic<int> retains{0}, sets{0}, failSets{0}, idQueries{0}, invalidId{0};
 bool nativeId = false;
+bool leaveWrongContextOnPop = false;
 int init(unsigned) { return 0; }
 int getCurrent(NativeContext* c) { *c = activeContext; return 0; }
 int setCurrent(NativeContext c) { ++sets; if (failSets > 0) { --failSets; return 5; } activeContext = c; return 0; }
@@ -45,14 +46,15 @@ int pushContext(NativeContext c) {
 }
 int popContext(NativeContext* c) {
     *c = activeContext;
-    activeContext = pushedFrom;
+    activeContext = leaveWrongContextOnPop ? nullptr : pushedFrom;
 #ifndef TEST_HIP_CONTEXT_GUARD
     runtimeDevice = pushedDevice;
 #endif
     return 0;
 }
 int getRuntimeDevice(int* d) { *d = runtimeDevice; return 0; }
-int setRuntimeDevice(int d) { runtimeDevice = d; return 0; }
+bool failDeviceRestore = false;
+int setRuntimeDevice(int d) { if (failDeviceRestore) return 5; runtimeDevice = d; return 0; }
 int retain(NativeContext* c, int d) { ++retains; *c = reinterpret_cast<void*>(0x1000 + d * 0x1000); return 0; }
 int getId(NativeContext c, unsigned long long* g) { ++idQueries; if (invalidId) return invalidId == 1 ? 2 : 5; *g = reinterpret_cast<std::uintptr_t>(c); return 0; }
 int getState(int, unsigned* flags, int* active) { *flags = 0; *active = !invalidId; return invalidId == 2 ? 5 : 0; }
@@ -233,6 +235,25 @@ int main(int argc, char** argv) {
         assert(guard.valid && activeContext == reinterpret_cast<void*>(0x1000) && runtimeDevice == 0);
     }
     assert(activeContext == reinterpret_cast<void*>(0x2000) && runtimeDevice == 1);
+#ifdef TEST_HIP_CONTEXT_GUARD
+    const int diagnosticsBefore = diagnostics;
+    failDeviceRestore = true;
+    {
+        CtxGuard guard(reinterpret_cast<void*>(0x1000));
+        assert(guard.valid);
+    }
+    failDeviceRestore = false;
+    assert(diagnostics == diagnosticsBefore + 1);
+    runtimeDevice = 1;
+    leaveWrongContextOnPop = true;
+    {
+        CtxGuard guard(reinterpret_cast<void*>(0x1000));
+        assert(guard.valid);
+        failSets = 1;
+    }
+    leaveWrongContextOnPop = false;
+    assert(diagnostics == diagnosticsBefore + 2);
+#endif
     std::cout << "PASS: actual context acquisition + lifetime, 64 threads, SetCurrent failure, two devices, native-ID=" << nativeId << ", retains=" << retains << "\n";
 }
 '''
@@ -256,7 +277,7 @@ def main():
             resource_start = text.index("struct ModuleRes")
             resource_end = text.index("thread_local bool recordingCapture", resource_start)
             define = '#define TEST_HIP_CONTEXT_GUARD\n' if backend == 'hip' else ''
-            code = define + PRELUDE + ALIASES + guard + contexts + text[start:end] + REAPER_PRELUDE + text[resource_start:resource_end] + text[reap_start:reap_end] + REAPER_TEST + RESOURCE_TEST + MAIN
+            code = define + PRELUDE + ALIASES + "void cleanupError(const std::string &);\n" + guard + contexts + text[start:end] + REAPER_PRELUDE + text[resource_start:resource_end] + text[reap_start:reap_end] + REAPER_TEST + RESOURCE_TEST + MAIN
             path = Path(directory) / (backend + '.cpp'); path.write_text(code)
             executable = path.with_suffix('')
             subprocess.run(shlex.split(args.cxx) + ['-std=c++17', '-pthread', '-O2', '-Wall', '-Wextra',

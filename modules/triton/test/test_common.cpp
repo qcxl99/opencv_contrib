@@ -77,6 +77,34 @@ TEST(DISABLED_Triton_Stress, TwoStreamTemporaryTables)
     EXPECT_EQ(uploads, after.table_frees - before.table_frees);
 }
 
+TEST(DISABLED_Triton_Stress, TableAtOrAbovePrivatePoolLimit)
+{
+    requireDevice();
+    namespace detail = cv::triton::detail;
+    const Mat host(1, 8, CV_8UC1, Scalar(73));
+    device::Image src;
+    src.upload(host);
+    device::Stream stream;
+    const auto before = detail::runtimeStats();
+    const Size sizes[] = {{16, 1}, {1677665, 16}, {8 * 1024 * 1024 + 256, 1}};
+    // The cubic table is exactly 32 MiB with 256-byte segment alignment.
+    // The last nearest table exceeds it by 1,028 bytes.
+    for (const Size &size : sizes)
+    {
+        SCOPED_TRACE(size);
+        device::Image dst(size, CV_8UC1);
+        const int interpolation = size.height == 16 ? INTER_CUBIC : INTER_NEAREST;
+        device::resize(src, dst, size, 0, 0, interpolation, stream);
+        stream.wait();
+        EXPECT_EQ(0., cvtest::norm(dst.download(), Mat(size, CV_8UC1, Scalar(73)), NORM_INF));
+        detail::reapCompleted();
+        EXPECT_EQ(0u, detail::runtimeStats().live_table_bytes);
+    }
+    const auto after = detail::runtimeStats();
+    EXPECT_EQ(3, after.table_uploads - before.table_uploads);
+    EXPECT_EQ(3, after.table_frees - before.table_frees);
+}
+
 // CPU-only control: supported depths/channels, separate row pitches, and byte corruption.
 TEST(Triton_Validation, GuardBandsBytewise)
 {
@@ -438,20 +466,50 @@ TEST(Triton_Common, CvtColorMixedScale)
 TEST(Triton_Common, CvtColorF32PermutationPreservesBits)
 {
     requireDevice();
-    std::uint32_t words[] = {0x80000000u, 0x3f800000u, 0x7fc12345u, 0x00000001u,
-                             0x40000000u, 0x7f800000u, 0xffc00001u, 0x00000000u};
-    const std::uint32_t expected[] = {words[2], words[1], words[0], words[3],
-                                      words[6], words[5], words[4], words[7]};
-    const Mat input(1, 2, CV_32FC4, words);
-    device::Image src, dst(input.size(), input.type());
-    src.upload(input);
+    const std::uint32_t words[] = {0x80000000u, 0x3f800000u, 0x7fc12345u, 0x00000001u,
+                                   0x40000000u, 0x7f800000u, 0xffc00001u, 0x00000000u};
+    constexpr int width = 8;
+    struct Permutation
+    {
+        int code, sourceChannels, destinationChannels;
+        int from[4]; // -1 inserts an opaque alpha.
+    };
+    const Permutation cases[] = {
+        {COLOR_BGR2BGRA, 3, 4, {0, 1, 2, -1}},
+        {COLOR_BGRA2BGR, 4, 3, {0, 1, 2}},
+        {COLOR_BGR2RGBA, 3, 4, {2, 1, 0, -1}},
+        {COLOR_RGBA2BGR, 4, 3, {2, 1, 0}},
+        {COLOR_BGR2RGB, 3, 3, {2, 1, 0}},
+        {COLOR_BGRA2RGBA, 4, 4, {2, 1, 0, 3}},
+        {COLOR_GRAY2BGR, 1, 3, {0, 0, 0}},
+        {COLOR_GRAY2BGRA, 1, 4, {0, 0, 0, -1}},
+    };
     device::Stream stream;
-    device::cvtColor(src, dst, COLOR_BGRA2RGBA, stream);
-    stream.wait();
-    const Mat got = dst.download();
-    ASSERT_EQ(input.size(), got.size());
-    ASSERT_EQ(input.type(), got.type());
-    EXPECT_EQ(0, std::memcmp(got.ptr(), expected, sizeof(expected)));
+    for (const auto &c : cases)
+    {
+        SCOPED_TRACE(c.code);
+        std::uint32_t inputWords[width * 4], expected[width * 4];
+        for (int x = 0; x < width; ++x)
+        {
+            for (int channel = 0; channel < c.sourceChannels; ++channel)
+                inputWords[x * c.sourceChannels + channel] = words[(x + channel) % width];
+            for (int channel = 0; channel < c.destinationChannels; ++channel)
+            {
+                const int source = c.from[channel];
+                expected[x * c.destinationChannels + channel] =
+                    source == -1 ? 0x3f800000u : inputWords[x * c.sourceChannels + source];
+            }
+        }
+        const Mat input(1, width, CV_MAKETYPE(CV_32F, c.sourceChannels), inputWords);
+        device::Image src, dst(input.size(), CV_MAKETYPE(CV_32F, c.destinationChannels));
+        src.upload(input);
+        device::cvtColor(src, dst, c.code, stream);
+        stream.wait();
+        const Mat got = dst.download();
+        ASSERT_EQ(input.size(), got.size());
+        ASSERT_EQ(CV_MAKETYPE(CV_32F, c.destinationChannels), got.type());
+        EXPECT_EQ(0, std::memcmp(got.ptr(), expected, width * c.destinationChannels * sizeof(expected[0])));
+    }
 }
 
 TEST(Triton_Common, CvtColorAllDeclaredCodesAndDepths)
@@ -484,12 +542,13 @@ TEST(Triton_Common, WarpFixedSamplingBoundaries)
 {
     requireDevice();
     device::Stream stream;
-    auto run = [&](const Mat &input, const Matx23d &matrix, Size size, int interpolation)
+    auto run = [&](const Mat &input, const Matx23d &matrix, Size size, int interpolation,
+                   int border = BORDER_REPLICATE, Scalar borderValue = Scalar())
     {
         device::Image src, dst(size, input.type());
         src.upload(input);
         device::warpAffine(src, dst, Mat(matrix), size, interpolation | WARP_INVERSE_MAP,
-                           BORDER_REPLICATE, Scalar(), stream);
+                           border, borderValue, stream);
         stream.wait();
         return dst.download();
     };
@@ -507,6 +566,12 @@ TEST(Triton_Common, WarpFixedSamplingBoundaries)
     }
     const Mat oddNearest = run(source, Matx23d(1, 0, 1.5, 0, 1, 0), Size(1, 1), INTER_NEAREST);
     EXPECT_EQ(2, int(oddNearest.at<uchar>(0, 0)));
+    for (float offset : {std::nextafter(-0.5f, -1.f), -0.5f, std::nextafter(-0.5f, 0.f)})
+    {
+        const Mat border = run(source, Matx23d(1, 0, offset, 0, 1, 0), Size(1, 1),
+                               INTER_NEAREST, BORDER_CONSTANT, Scalar(99));
+        EXPECT_EQ(offset < -0.5f ? 99 : 0, int(border.at<uchar>(0, 0)));
+    }
 
     uchar rampValues[] = {0, 1, 2, 3}, roundedValues[] = {0, 2, 2};
     const Mat ramp(1, 4, CV_8UC1, rampValues), rounded(1, 3, CV_8UC1, roundedValues);
@@ -523,6 +588,11 @@ TEST(Triton_Common, WarpFixedSamplingBoundaries)
     const Mat cubic(3, 4, CV_8UC1, cubicValues), cubicExpected(3, 1, CV_8UC1, saturatedValues);
     const Mat got = run(cubic, Matx23d(1, 0, 1.5, 0, 1, 0), cubicExpected.size(), INTER_CUBIC);
     EXPECT_EQ(0., cv::norm(got, cubicExpected, NORM_INF));
+    ushort cubic16Values[] = {65535, 0, 65535, 0, 0, 65535, 65535, 0, 65535, 0, 0, 65535};
+    ushort saturated16Values[] = {32768, 65535, 0};
+    const Mat cubic16(3, 4, CV_16UC1, cubic16Values), cubic16Expected(3, 1, CV_16UC1, saturated16Values);
+    const Mat got16 = run(cubic16, Matx23d(1, 0, 1.5, 0, 1, 0), cubic16Expected.size(), INTER_CUBIC);
+    EXPECT_EQ(0., cv::norm(got16, cubic16Expected, NORM_INF));
 }
 
 TEST(Triton_Common, WarpModesDepthsBordersAndLayouts)

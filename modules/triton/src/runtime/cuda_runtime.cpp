@@ -677,7 +677,9 @@ CUmemoryPool tablePool(std::uint64_t retain)
 CUresult allocateTableMemory(CUdeviceptr *base, std::size_t bytes, CUstream stream)
 {
     const std::size_t retain = recordingCapture ? 0 : tablePoolRetention();
-    if (retain != 0 && bytes <= tablePoolCapacity)
+    // A request exactly at the pool limit can round up to a second backing
+    // block on HIP. Leave such requests to the stream's current allocator.
+    if (retain != 0 && bytes < tablePoolCapacity)
     {
         if (CUmemoryPool pool = tablePool(retain))
         {
@@ -981,7 +983,7 @@ std::shared_ptr<ModuleRes> moduleFor(KernelKey key, CUcontext ctx, std::uint64_t
             }
             HelperCommand command = helperCommand(c);
             command.cache_lock_fd = cacheLock.fd();
-            CompileOutcome o = compile_key(command, key, kernels_source, c.cache);
+            CompileOutcome o = compile_key(command, key, kernels_source, c.cache, budget);
             if (!o.status.ok())
             {
                 st = o.status;
